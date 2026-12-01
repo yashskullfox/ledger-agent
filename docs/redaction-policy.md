@@ -35,3 +35,9 @@ Add path patterns to `redaction.allowlist` to suppress entire files.
 ## Pre-commit hook
 
 After `make install-hooks`, every `git commit` runs the scanner against staged files.
+
+## Amendment 2026-11-30 (GOAL-2026-11, P-04 / P-17)
+
+- Protected names (entity names from the DB `entities` table plus `FI_PRIVACY_ENTITY_NAME` and `FI_PARTNER_<n>_NAME`) are redacted in every egress scope, and `audit_egress` blocks any that remain (category `protected_name`).
+- **Fail closed**: if the DB exists but its entity names cannot be read, every egress scope blocks with category `protected_names_unavailable`. The message carries no values and no path, and the read is retried on the next call. The local `log` scope continues on env names only. A missing DB or zero entities is not an error.
+

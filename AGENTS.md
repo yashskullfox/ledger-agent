@@ -32,7 +32,7 @@ All four forms must produce identical numbers. Divergence > $1 is P0 (R-51 / ARC
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q                                               # 2150 passed, 0 xfailed (no known egress leaks), 0 failed (2026-11-28)
+pytest -q                                               # 2314 passed, 0 xfailed (no known egress leaks), 0 failed (2026-11-30)
 python scripts/check_doc_redaction.py --strict --all-tracked  # must stay at 0 hits
 ```
 
@@ -47,7 +47,7 @@ The 0-skipped result holds only when `data/db/financials.db` exists. `tests/inte
 ```
 ledger_agent/core/
   api.py                ← 7 public functions + record_pte_payment (single source of truth)
-  database.py           ← SQLite; SCHEMA_VERSION=7
+  database.py           ← SQLite; SCHEMA_VERSION=9
   models.py             ← Entity/Account/Transaction/Position/Snapshot/PositionType
   parsers/              ← bank_x{,2,3,4}_checking, bank_x4_creditcard,
                            broker_y_brokerage, broker_z  (+base, registry)
@@ -83,7 +83,7 @@ There are no top-level `core/`, `accounting/`, `intelligence/`, `parsers/`, or `
 | ARCH-28 Margin liability | ✅ Done | `balance_sheet.py:268-281`, `test_liability_recognition.py` |
 | ARCH-29 Partner withholding | ✅ Done | `accounting/withholding.py`, `api.py:289-291`, `test_withholding.py` |
 | ARCH-30 Multi-entity isolation | ✅ Done | `api.py:163-176`, `test_entity_isolation.py` |
-| ARCH-31 Prior period adjustments | ✅ Done | `accounting/continuity.py:75-100`, `test_continuity.py` |
+| ARCH-31 Prior period adjustments | ⛔ Superseded (R-02 / owner decision D4, 2026-11-30) | Breaks are reported only, never booked: `accounting/continuity.py` `find_continuity` / `list_discontinuities`, `test_continuity.py` |
 | ARCH-32 Cross-form parity / CPA parity | ✅ Done | `test_2024_cpa_parity.py`, `test_customer_summary_parity.py` |
 | W26 Test regression (coa_code) | ✅ Done | `test_liability_recognition.py` lines 122, 161 |
 | W27 Customer summary contract | ✅ Done | `docs/customer-summary-contract.md` (APPROVED); `core/api.py` `CustomerSummary` dataclass |

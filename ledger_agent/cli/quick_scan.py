@@ -91,6 +91,8 @@ def cmd_quick_scan(folder: str | None = None, force: bool = False) -> None:
     failed: list[str] = []
     # C-12: entities whose accounts received rows in this scan (transfer-candidate pass).
     touched_entities: set[str] = set()
+    # C-15: fiscal years touched per entity (partner-withholding reclass).
+    touched_years: dict[str, set[int]] = {}
 
     for pdf_path in pdf_files:
         print_info(f"\n📄 Processing: [bold]{pdf_path.name}[/bold]")
@@ -102,7 +104,9 @@ def cmd_quick_scan(folder: str | None = None, force: bool = False) -> None:
                 prompt_classify_fn=prompt_classify,
             )
             if touched:
-                touched_entities.add(touched)
+                touched_entities.add(touched[0])
+                if touched[1]:
+                    touched_years.setdefault(touched[0], set()).add(touched[1])
             imported_count += 1
         except _AlreadyImportedSkip:
             print_warning(f"  ⏭  Already imported – skipping ({pdf_path.name})")
@@ -122,6 +126,13 @@ def cmd_quick_scan(folder: str | None = None, force: bool = False) -> None:
     )
     if failed:
         print_warning("Failed files: " + ", ".join(failed))
+
+    # C-15: partner-withholding reclass once per touched entity and year, after all
+    # classification and before the transfer pass (same order as import_statements).
+    from ledger_agent.cli.commands import _reclassify_withholding
+    for entity_id in sorted(touched_years):
+        for year in sorted(touched_years[entity_id]):
+            _reclassify_withholding(entity_id, year)
 
     # C-12: after every statement is in (both legs of a transfer may sit in different
     # PDFs), run the C-03 transfer-candidate pass once per affected entity.
@@ -181,11 +192,13 @@ def _load_all_parsers() -> None:
     import ledger_agent.core.parsers  # noqa: F401
 
 
-def _import_single(pdf_path: Path, entity, force: bool, prompt_classify_fn) -> str | None:
+def _import_single(
+    pdf_path: Path, entity, force: bool, prompt_classify_fn
+) -> tuple[str, int | None] | None:
     """Import one PDF. Raises _AlreadyImportedSkip or ParserNotFoundError.
 
-    Returns the entity id owning the account that received transactions (C-12), or
-    ``None`` when the statement had none.
+    Returns ``(entity id owning the account that received transactions, statement
+    fiscal year)`` (C-12 / C-15), or ``None`` when the statement had none.
     """
     from ledger_agent.cli.commands import _default_account_name, _infer_account_type
     from ledger_agent.core.database import (
@@ -252,7 +265,10 @@ def _import_single(pdf_path: Path, entity, force: bool, prompt_classify_fn) -> s
         if stmt.snapshot else
         f"  ✓ {stmt.institution} | {stmt.statement_period} | {len(stmt.transactions)} txns"
     )
-    return acct.entity_id if stmt.transactions else None
+    if not stmt.transactions:
+        return None
+    from ledger_agent.cli.commands import _statement_year
+    return acct.entity_id, _statement_year(stmt)
 
 
 def _show_tax_estimate(year: int) -> None:

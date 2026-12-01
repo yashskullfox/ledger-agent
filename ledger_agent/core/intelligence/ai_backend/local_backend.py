@@ -244,6 +244,25 @@ class LocalBackend(AIBackend):
     ) -> dict[str, Any]:
         desc_up = description.upper()
 
+        # 0. C-05 / D3: federal / PTET tax payments (outflows) route by memo cue.
+        if amount < 0:
+            from ledger_agent.core.accounting.withholding import classify_tax_payment
+
+            tax = classify_tax_payment(description)
+            if tax is not None:
+                if tax.code == "9999":  # ambiguous: leave for review, never auto-book
+                    return {
+                        "coa_code": "9999",
+                        "coa_name": "Unclassified – Review Required",
+                        "is_transfer": False,
+                        "confidence": 0.20,
+                        "reason": "Federal tax payment without a payroll / 1040-ES cue",
+                    }
+                _usage_counts[tax.code] = _usage_counts.get(tax.code, 0) + 1
+                return _rule_result(
+                    tax.code, tax.name, False, amount, 0.90, f"Tax payment cue for '{tax.name}'"
+                )
+
         # 1. Keyword rules (sign-aware, C-01)
         for pattern, code, name, xfer in _COMPILED_RULES:
             if not pattern.search(desc_up):

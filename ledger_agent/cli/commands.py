@@ -76,6 +76,38 @@ def _entity_account_ids(entity_id: str) -> list[str]:
     return [a.id for a in AccountRepo.list_for_entity(entity_id)]
 
 
+def _statement_year(stmt) -> int | None:
+    """Fiscal year of a parsed statement: its period's year, else its first txn date."""
+    if stmt.statement_period:
+        try:
+            return int(stmt.statement_period.split("-")[0])
+        except (ValueError, IndexError):
+            pass
+    for t in stmt.transactions:
+        if t.date:
+            return t.date.year
+    return None
+
+
+def _reclassify_withholding(entity_id: str, year: int | None) -> int:
+    """C-15: ARCH-29 partner-withholding reclass (5050/5055 tax payments -> 3040).
+
+    Same call ``api.import_statements`` makes after classification, scoped to one
+    entity and fiscal year.  Best-effort: a failure is logged, never raised.
+    """
+    if not entity_id or not year:
+        return 0
+    try:
+        from ledger_agent.core.accounting.withholding import reclassify_partner_withholding
+        n = reclassify_partner_withholding(entity_id, year)
+        if n:
+            log.info("Reclassified %d partner withholding txn(s) for FY%d", n, year)
+        return n
+    except Exception as rw_exc:
+        log.warning("Withholding reclassification skipped: %s", rw_exc)
+        return 0
+
+
 def cmd_import(pdf_path: str | None = None) -> None:
     """
     Parse a PDF statement and persist all extracted data to the database.
@@ -166,6 +198,11 @@ def cmd_import(pdf_path: str | None = None) -> None:
         print_success(f"Classification complete: {auto} auto, {prompted} prompted.")
     else:
         print_info("  → All transactions pre-classified.")
+
+    # C-15: partner-withholding reclass right after classification (as in
+    # api.import_statements), before the transfer pass and reconcile.
+    if stmt.transactions and acct.entity_id:
+        _reclassify_withholding(acct.entity_id, _statement_year(stmt))
 
     # C-12: the C-03 transfer-candidate pass for the account's entity, after classify
     # and before the reconcile below (so newly confirmed transfers get reconciled).

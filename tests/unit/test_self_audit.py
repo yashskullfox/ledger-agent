@@ -421,8 +421,8 @@ def test_income_consistency_warn():
 
 CHECK_NAMES = [
     "statement_tieout", "account_continuity", "unknown_coa_codes", "period_coverage",
-    "unclassified", "transfer_matching", "owner_draw_candidates", "trade_term_unknown",
-    "k1_allocation", "income_consistency",
+    "unclassified", "transfer_matching", "owner_draw_candidates", "tax_payment_ambiguous", "trade_term_unknown",
+    "k1_allocation", "income_consistency", "equity_rollforward",
 ]
 
 
@@ -606,3 +606,200 @@ def test_bridge_audit_year_has_no_names_and_matches_api(adb, capsys):
             == [(c["name"], c["status"]) for c in a["checks"]])
     folded = raw.casefold()
     assert sum(1 for n in _NEEDLES if n.casefold() in folded) == 0
+
+
+# ── equity_rollforward (R-04) ─────────────────────────────────────────────────
+
+def _eq(fy=FY):
+    from ledger_agent.core.accounting.self_audit import check_equity_rollforward
+
+    return check_equity_rollforward(fy)
+
+
+def test_equity_rollforward_ties_pass(adb):
+    _clean_full_year()
+    _insert(_txn(CHK, f"{FY}-06", "500.00", coa="3010", description="Capital in"))
+    _snap(CHK, f"{FY}-06", "1490.00", beg="1010.00")  # not the best period; harmless
+    # Re-tie every later month: +500 contribution, plus a 200 draw in December.
+    _insert(_txn(CHK, f"{FY}-12", "-200.00", coa="3040", description="Draw"))
+    bal = Decimal("1000.00")
+    for m in range(1, 13):
+        per = f"{FY}-{m:02d}"
+        delta = Decimal("-10.00") + (Decimal("500") if m == 6 else 0) - (200 if m == 12 else 0)
+        _snap(CHK, per, bal + delta, beg=bal)
+        bal += delta
+    r = _eq()
+    assert r.status == "pass", r
+    d = r.details[0]
+    assert d["opening_equity"] == "1000.00" and d["net_income"] == "-120.00"
+    assert d["contributions"] == "500.00" and d["distributions"] == "200.00"
+    assert d["closing_equity"] == "1180.00" and d["unexplained"] == "0.00"
+
+
+def test_equity_rollforward_missing_transaction_warns_with_amount(adb):
+    _clean_full_year()
+    _snap(CHK, f"{FY}-12", "830.00", beg="890.00")  # 50.00 left the account untracked
+    r = _eq()
+    assert r.status == "warn"
+    assert r.details[0]["unexplained"] == "-50.00"
+
+
+def test_equity_rollforward_no_prior_year_not_applicable(adb):
+    from ledger_agent.core.database import get_conn
+
+    _clean_full_year()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM account_snapshots WHERE statement_period=?", (f"{FY - 1}-12",))
+    r = _eq()
+    assert r.status == "not_applicable" and "prior-year" in r.summary
+
+
+def test_partner_capital_rollforward_components_sum(adb, monkeypatch):
+    from ledger_agent.core import api
+
+    monkeypatch.setenv("FI_PARTNER_1_CAPITAL", "0.60")
+    monkeypatch.setenv("FI_PARTNER_2_CAPITAL", "0.40")
+    monkeypatch.setenv("FI_PARTNER_1_PL", "0.70")
+    monkeypatch.setenv("FI_PARTNER_2_PL", "0.30")
+    _clean_full_year()
+    _insert(_txn(CHK, f"{FY}-12", "-33.33", coa="3040", description="Draw"))
+    _snap(CHK, f"{FY}-12", "846.67", beg="890.00")
+    m2 = api.partner_capital_rollforward(FY)
+    assert m2 is not None
+    ent = m2["entity"]
+    for col, key in (("beginning_capital", "opening_equity"), ("net_income_share", "net_income"),
+                     ("distributions", "distributions")):
+        assert sum(p[col] for p in m2["partners"].values()) == ent[key]
+    ending = sum(p["ending_capital"] for p in m2["partners"].values())
+    assert ending == ent["expected_closing"] == ent["closing_equity"] - ent["unexplained"]
+    for p in m2["partners"].values():
+        assert p["ending_capital"] == (p["beginning_capital"] + p["net_income_share"]
+                                       + p["contributions"] - p["distributions"])
+
+
+def test_partner_capital_rollforward_none_without_prior_year(adb):
+    from ledger_agent.core import api
+
+    _snap(CHK, f"{FY}-01", "990.00", beg="1000.00")
+    _insert(_txn(CHK, f"{FY}-01", "-10.00", coa="5010"))
+    assert api.partner_capital_rollforward(FY) is None
+
+
+# ── R-11: unrealised market movement as its own roll-forward component ───────
+
+BRK = "acct-audit-brk"
+
+
+def _add_brokerage(adb):
+    from ledger_agent.core.database import AccountRepo
+    from ledger_agent.core.models import Account, AccountType
+
+    AccountRepo.upsert(Account(
+        id=BRK, entity_id=ENTITY_ID, name="Quillbrook Brokerage", institution="BROKER_Y",
+        account_type=AccountType.BROKERAGE, account_number_masked="****5521",  # redaction: allow
+    ), adb)
+
+
+def _brk_snap(period, gross):
+    from ledger_agent.core.database import SnapshotRepo
+    from ledger_agent.core.models import AccountSnapshot
+
+    SnapshotRepo.upsert(AccountSnapshot(
+        account_id=BRK, statement_period=period, ending_balance=Decimal(str(gross)),
+        gross_asset_value=Decimal(str(gross)),
+    ))
+
+
+def _brk_pos(period, qty, price, cost):
+    from ledger_agent.core.database import PositionRepo
+    from ledger_agent.core.models import Position
+
+    PositionRepo.upsert_period([Position(
+        account_id=BRK, symbol="TICKER_SEC1", name="SEC1", quantity=Decimal(str(qty)),
+        price_per_unit=Decimal(str(price)), market_value=Decimal(str(qty * price)),
+        statement_period=period,
+        cost_basis=None if cost is None else Decimal(str(cost)),
+    )])
+
+
+def test_unrealised_price_rise_no_trades_passes(adb):
+    _clean_full_year()
+    _add_brokerage(adb)
+    _brk_snap(f"{FY - 1}-12", "5000.00")
+    _brk_pos(f"{FY - 1}-12", 100, 50, "4000.00")
+    _brk_snap(f"{FY}-12", "5600.00")
+    _brk_pos(f"{FY}-12", 100, 56, "4000.00")
+    r = _eq()
+    assert r.status == "pass", r
+    d = r.details[0]
+    assert d["unrealised_market_movement"] == "600.00"
+    assert d["unrealised_method"] == "cost_basis" and d["unexplained"] == "0.00"
+    assert d["opening_equity"] == "6000.00"
+
+
+def test_unrealised_with_sale_no_double_count(adb):
+    _clean_full_year()
+    _add_brokerage(adb)
+    _brk_snap(f"{FY - 1}-12", "5000.00")
+    _brk_pos(f"{FY - 1}-12", 100, 50, "4000.00")
+    # Sell 40 @ 60 (cost 1600): realised 800 in NI; 60 left @ 70, cost 2400; proceeds as cash.
+    _insert(_txn(BRK, f"{FY}-06", "800.00", coa="4010", description="Realised sale"))
+    _brk_snap(f"{FY}-12", "6600.00")
+    _brk_pos(f"{FY}-12", 60, 70, "2400.00")
+    r = _eq()
+    assert r.status == "pass", r
+    d = r.details[0]
+    assert d["unrealised_method"] == "cost_basis"
+    assert d["unrealised_market_movement"] == "800.00"  # (4200-2400) - (5000-4000)
+    assert d["net_income"] == "680.00"  # -120 expenses + 800 realised, counted once
+    assert d["unexplained"] == "0.00"
+
+
+def test_unrealised_approximate_when_cost_basis_missing(adb):
+    _clean_full_year()
+    _add_brokerage(adb)
+    _brk_snap(f"{FY - 1}-12", "5000.00")
+    _brk_pos(f"{FY - 1}-12", 100, 50, None)
+    _insert(_txn(BRK, f"{FY}-06", "800.00", coa="4010", description="Realised sale"))
+    _brk_snap(f"{FY}-12", "6600.00")
+    _brk_pos(f"{FY}-12", 60, 70, None)
+    r = _eq()
+    d = r.details[0]
+    assert r.status == "pass", r
+    assert d["unrealised_method"] == "approximate"
+    assert d["unrealised_market_movement"] == "800.00" and d["unexplained"] == "0.00"
+
+
+def test_unrealised_real_gap_stays_unexplained(adb):
+    _clean_full_year()
+    _add_brokerage(adb)
+    _brk_snap(f"{FY - 1}-12", "5000.00")
+    _brk_pos(f"{FY - 1}-12", 100, 50, "4000.00")
+    _brk_snap(f"{FY}-12", "5600.00")
+    _brk_pos(f"{FY}-12", 100, 56, "4000.00")
+    _snap(CHK, f"{FY}-12", "830.00", beg="890.00")  # 50.00 left the checking account untracked
+    r = _eq()
+    assert r.status == "warn"
+    assert r.details[0]["unexplained"] == "-50.00"
+
+
+def test_partner_rollforward_includes_unrealised_by_pl_pct(adb, monkeypatch):
+    from ledger_agent.core import api
+
+    monkeypatch.setenv("FI_PARTNER_1_CAPITAL", "0.60")
+    monkeypatch.setenv("FI_PARTNER_2_CAPITAL", "0.40")
+    monkeypatch.setenv("FI_PARTNER_1_PL", "0.70")
+    monkeypatch.setenv("FI_PARTNER_2_PL", "0.30")
+    _clean_full_year()
+    _add_brokerage(adb)
+    _brk_snap(f"{FY - 1}-12", "5000.00")
+    _brk_pos(f"{FY - 1}-12", 100, 50, "4000.00")
+    _brk_snap(f"{FY}-12", "5600.00")
+    _brk_pos(f"{FY}-12", 100, 56, "4000.00")
+    m2 = api.partner_capital_rollforward(FY)
+    parts = m2["partners"]
+    assert sum(p["unrealised_market_movement"] for p in parts.values()) == Decimal("600.00")
+    assert parts["partner_1"]["unrealised_market_movement"] == Decimal("420.00")
+    assert m2["basis"]["unrealised_market_movement"] == "profit_loss_pct"
+    ending = sum(p["ending_capital"] for p in parts.values())
+    assert ending == m2["entity"]["closing_equity"]  # nothing left unexplained

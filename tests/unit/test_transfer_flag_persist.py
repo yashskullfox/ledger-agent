@@ -1,7 +1,7 @@
 """
 tests/unit/test_transfer_flag_persist.py  –  G-00 group 6.
 
-* ``SCHEMA_VERSION = 8``: ``init_db`` on a v7 DB backfills ``is_transfer=1`` for rows
+* ``SCHEMA_VERSION = 9``: ``init_db`` on a v7 DB backfills ``is_transfer=1`` for rows
   coded ``9000`` (inter-account transfer).
 * ``TransactionRepo.update_coa_with_meta(..., is_transfer=)`` persists the flag;
   code ``9000`` always implies a transfer; ``is_transfer=None`` never clears it.
@@ -92,10 +92,10 @@ def _get(tx_id: str):
     return txn
 
 
-def test_schema_version_is_8():
+def test_schema_version_is_9():
     from ledger_agent.core.database import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
 
 
 def test_v7_to_v8_migration_backfills_transfer_flag(xfer_db):
@@ -115,7 +115,7 @@ def test_v7_to_v8_migration_backfills_transfer_flag(xfer_db):
 
     assert _flag(xfer_db, "t-xfer") == 1
     assert _flag(xfer_db, "t-opex") == 0  # only 9000 rows are backfilled
-    assert _version(xfer_db) == "8"
+    assert _version(xfer_db) == "9"
 
 
 def test_update_coa_with_meta_9000_sets_flag(xfer_db):

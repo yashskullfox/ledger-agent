@@ -301,8 +301,9 @@ class TestClassifierCandidates:
         monkeypatch.setattr(ai_backend, "get_backend", lambda: _Fake())
         t = classify_transaction(_txn("ZELLE FROM ALICE", "300", tags=[TAG]), coa)
         assert t.coa_code != "9000" and t.is_transfer is False
+        # C-16: an untagged row without an own-account cue ignores the verdict too
         legacy = classify_transaction(_txn("ZELLE FROM ALICE", "300"), coa)
-        assert legacy.coa_code == "9000"
+        assert legacy.coa_code != "9000" and legacy.is_transfer is False
 
     def test_candidate_result_not_remembered(self, coa):
         classify_transaction(_txn("WIRE OUT ACME LAW LLP", "-450", tags=[TAG]), coa)

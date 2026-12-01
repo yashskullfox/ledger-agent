@@ -196,3 +196,16 @@ def test_static_guard_detects_root_config_import(tmp_path):
         encoding="utf-8",
     )
     assert _root_config_imports(sample) == [1, 2, 6]
+
+
+def test_declared_console_scripts():
+    """X-09 (D7): the broken ``fi = "main:main"`` script is dropped; the others remain."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # py310
+        pytest.skip("tomllib needs Python 3.11+")
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = data["project"]["scripts"]
+    assert "fi" not in scripts
+    assert scripts["ledger"] == "ledger_agent.cli.main:app"
+    assert scripts["ledger-agent-mcp"] == "ledger_agent.mcp.server:main"

@@ -60,6 +60,46 @@ def _load_listed_last4() -> frozenset[str]:
 # Last-4 digits of the owners' own accounts. Module-level so tests can monkeypatch it.
 OWNER_DRAW_LAST4: frozenset[str] = _load_listed_last4()
 
+PARTNER_TAG_PREFIX = "partner:"
+
+
+def _load_partner_map() -> dict[str, str]:
+    """Read optional ``OWNER_DRAW_ACCOUNTS["partner_by_last4"]`` (C-17).
+
+    Maps an owner account's last 4 digits to a partner id. Missing or malformed
+    (anything but a dict of 4-digit str -> non-empty str) yields no attribution.
+    """
+    try:
+        from private.institutions import OWNER_DRAW_ACCOUNTS as _CFG  # type: ignore
+    except ImportError:
+        return {}
+    try:
+        raw = _CFG.get("partner_by_last4") or {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            k2, v2 = str(k).strip(), str(v).strip().lower()
+            if len(k2) == 4 and k2.isdigit() and v2:
+                out[k2] = v2
+        return out
+    except (AttributeError, TypeError):
+        return {}
+
+
+# Owner account last-4 -> partner id. Module-level so tests can monkeypatch it.
+PARTNER_BY_LAST4: dict[str, str] = _load_partner_map()
+
+
+def partner_tag(txn: Transaction) -> str | None:
+    """The partner id carried by a ``partner:<id>`` tag on ``txn``, if any."""
+    for t in txn.tags or []:
+        if isinstance(t, str) and t.startswith(PARTNER_TAG_PREFIX):
+            pid = t[len(PARTNER_TAG_PREFIX):].strip().lower()
+            if pid:
+                return pid
+    return None
+
 # A 4-digit group immediately preceded by an account marker, case-insensitive.
 # The grammar lives in core/privacy.py (ACCOUNT_MARKER_PATTERN / ACCOUNT_REF_RE)
 # so this matcher and the egress firewall (P-05) agree on what an account
@@ -162,6 +202,9 @@ def apply_owner_draw_rule(
             txn.transaction_type = TransactionType.DEBIT
         if OWNER_DRAW_CANDIDATE_TAG in txn.tags:
             txn.tags = [t for t in txn.tags if t != OWNER_DRAW_CANDIDATE_TAG]
+        partners = {PARTNER_BY_LAST4[r] for r in refs if r in PARTNER_BY_LAST4}
+        if len(partners) == 1 and partner_tag(txn) is None:  # ambiguous -> unattributed
+            txn.tags = [*txn.tags, PARTNER_TAG_PREFIX + next(iter(partners))]
         return "draw"
     if not _is_transfer_like(txn):
         return None

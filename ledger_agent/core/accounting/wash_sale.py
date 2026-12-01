@@ -33,7 +33,8 @@ Limitations of the computed path:
     - Position granularity is monthly; the wash-sale window is 30 days.
       We use adjacent period-end deltas as a conservative approximation.
     - "Substantially identical" security is approximated by exact ticker
-      match; options / different share classes are not detected.
+      match; options are keyed by their own contract (C-18 option ticker), never
+      matched to the underlying stock; different share classes are not detected.
     - Cost-basis tracking is per-position aggregate, not per-lot.
 
 All computed and CSV values are in USD, positive = amount to add BACK to
@@ -229,6 +230,22 @@ def _prev_period(period: str) -> str:
     return f"{y:04d}-{m-1:02d}"
 
 
+def _symbol_from_tags(tags: list) -> str:
+    """C-18 matching key: the instrument name, i.e. the option ticker for an option
+    contract (canonical form, so different strikes/expiries never conflate) and the
+    stock ticker otherwise.  An option is NOT treated as substantially identical to
+    its underlying (a CPA question; behaviour unchanged: exact-instrument match only).
+    """
+    from ledger_agent.core.parsers.base import is_option_instrument, normalize_instrument
+    for candidate in reversed(tags):
+        if isinstance(candidate, str) and is_option_instrument(candidate):
+            return normalize_instrument(candidate)
+    for candidate in reversed(tags):
+        if isinstance(candidate, str) and candidate.isupper() and 1 <= len(candidate) <= 8:
+            return candidate
+    return ""
+
+
 def _load_loss_sales(entity_id: str, fiscal_year: int) -> list[LossSaleEvent]:
     """Every SELL transaction with a negative amount (realised loss) for
     ``entity_id`` in ``fiscal_year``. Ticker comes from the parser's
@@ -254,11 +271,7 @@ def _load_loss_sales(entity_id: str, fiscal_year: int) -> list[LossSaleEvent]:
             tags = json.loads(r["tags"] or "[]")
         except (TypeError, ValueError):
             tags = []
-        symbol = ""
-        for candidate in reversed(tags):
-            if isinstance(candidate, str) and candidate.isupper() and 1 <= len(candidate) <= 8:
-                symbol = candidate
-                break
+        symbol = _symbol_from_tags(tags)
         if not symbol:
             continue
         try:
@@ -281,6 +294,22 @@ def _load_position_qty(entity_id: str, period: str, symbol: str) -> Decimal:
     """Total ``quantity`` for ``symbol`` at end of ``period`` across all
     accounts held by ``entity_id``. Returns 0 if no matching row."""
     from ledger_agent.core.database import get_conn  # deferred
+    from ledger_agent.core.parsers.base import is_option_instrument, normalize_instrument
+    if is_option_instrument(symbol):
+        # Stored rows may predate C-18 naming: compare canonical forms.
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT p.symbol, p.quantity FROM positions p "
+                "  JOIN accounts a ON a.id = p.account_id "
+                " WHERE a.entity_id = ? AND p.statement_period = ?",
+                (entity_id, period),
+            ).fetchall()
+        want = normalize_instrument(symbol)
+        total = Decimal("0")
+        for r in rows:
+            if normalize_instrument(r["symbol"]) == want:
+                total += Decimal(str(r["quantity"] or "0"))
+        return total
     with get_conn() as conn:
         row = conn.execute(
             "SELECT COALESCE(SUM(CAST(p.quantity AS REAL)), 0) AS q "

@@ -1,133 +1,88 @@
 """
-accounting/continuity.py  –  Fiscal-year period continuity checker (R-72 / ARCH-31)
+accounting/continuity.py  –  Per-account period continuity (R-02, supersedes ARCH-31 booking)
+
+Continuity means: for each account, the opening balance of statement N equals the closing
+balance of statement N-1 (January is seeded by the prior year's December).  Normal activity
+is NOT a discontinuity.  Breaks are REPORTED ONLY — nothing here writes to the database and
+no prior-period adjustment entries are ever booked (owner decision D4).
+
+Pure module: reads SQLite via a connection passed in (or ``get_conn``).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from decimal import Decimal
 
+TOLERANCE = Decimal("0.01")
 
-def check_period_continuity(
-    entity_id: str,
-    period_a: str,
-    period_b: str,
-) -> Decimal | None:
-    """
-    Compare the total ending balance of period_a against the total ending balance
-    of period_b for the same entity. Returns the delta (period_b - period_a), or
-    None if either period has no snapshot data.
 
-    A delta of 0 means clean carry-forward. A non-zero delta means untracked
-    prior-period adjustments exist and should be materialised as
-    TransactionType.PRIOR_PERIOD_ADJUSTMENT rows.
-
-    Args:
-        entity_id: The entity to check.
-        period_a: The earlier period (e.g. "2024-12").
-        period_b: The later period (e.g. "2025-01").
-
-    Returns:
-        Decimal delta (period_b total - period_a total), or None if data absent.
-    """
-    from ledger_agent.core.database import AccountRepo, SnapshotRepo
-
-    accounts = AccountRepo.list_for_entity(entity_id)
-    if not accounts:
+def _dec(v) -> Decimal | None:
+    if v is None or v == "":
         return None
-
-    def _total_ending(period: str) -> Decimal | None:
-        snapshots = SnapshotRepo.list_for_entity(entity_id)
-        period_snaps = [s for s in snapshots if s.statement_period == period]
-        if not period_snaps:
-            return None
-        return sum((s.ending_balance for s in period_snaps), Decimal("0"))
-
-    closing_a = _total_ending(period_a)
-    closing_b = _total_ending(period_b)
-
-    if closing_a is None or closing_b is None:
-        return None
-
-    return closing_b - closing_a
-
-
-def list_discontinuities(
-    entity_id: str,
-    periods: list[str],
-) -> list[tuple[str, str, Decimal]]:
-    """
-    Check all consecutive period pairs in `periods` for carry-forward gaps.
-
-    Returns a list of (period_a, period_b, delta) tuples where delta != 0.
-    An empty list means perfect continuity across all periods.
-    """
-    results = []
-    sorted_periods = sorted(periods)
-    for i in range(len(sorted_periods) - 1):
-        pa = sorted_periods[i]
-        pb = sorted_periods[i + 1]
-        delta = check_period_continuity(entity_id, pa, pb)
-        if delta is not None and delta != Decimal("0"):
-            results.append((pa, pb, delta))
-    return results
-
-
-def materialise_prior_period_adjustments(
-        entity_id: str,
-        period_a: str,
-        period_b: str,
-        *,
-        dry_run: bool = False,
-) -> Decimal | None:
-    """
-    If a carry-forward gap exists between period_a and period_b, create a
-    ``TransactionType.PRIOR_PERIOD_ADJUSTMENT`` transaction in the database
-    to reconcile it.
-
-    Args:
-        entity_id: The entity to check.
-        period_a: The earlier period (e.g. "2024-12").
-        period_b: The later period (e.g. "2025-01").
-        dry_run: If True, compute and return the delta but do NOT write to DB.
-
-    Returns:
-        The delta written (or that would be written), or None if no data.
-    """
-    import uuid
-    from datetime import date as date_
-
-    from ledger_agent.core.database import AccountRepo, TransactionRepo
-    from ledger_agent.core.models import Transaction, TransactionType
-
-    delta = check_period_continuity(entity_id, period_a, period_b)
-    if delta is None or delta == Decimal("0"):
-        return delta
-
-    if dry_run:
-        return delta
-
-    # Resolve the first account for this entity to attach the adjustment to
-    accounts = AccountRepo.list_for_entity(entity_id)
-    if not accounts:
-        return None
-    account_id = accounts[0].id
-
-    # Parse first day of period_b as the adjustment date
     try:
-        year, month = (int(x) for x in period_b.split("-", 1))
-        adj_date = date_(year, month, 1)
-    except (ValueError, AttributeError):
+        return Decimal(str(v))
+    except Exception:
         return None
 
-    txn = Transaction(
-        id=str(uuid.uuid4()),
-        account_id=account_id,
-        date=adj_date,
-        description=f"Prior-period adjustment: {period_a} \u2192 {period_b}",
-        amount=abs(delta),
-        transaction_type=TransactionType.PRIOR_PERIOD_ADJUSTMENT,
-        statement_period=period_b,
-        is_transfer=False,
-        coa_code="9999",
-    )
-    TransactionRepo.bulk_insert([txn])
-    return delta
+
+def _next_period(p: str) -> str:
+    y, m = int(p[:4]), int(p[5:7]) + 1
+    if m == 13:
+        y, m = y + 1, 1
+    return f"{y}-{m:02d}"
+
+
+def _snapshots(conn, entity_id: str, fiscal_year: int):
+    return conn.execute(
+        "SELECT s.account_id, a.account_type, s.statement_period, "
+        "       s.beginning_balance, s.ending_balance "
+        "FROM account_snapshots s JOIN accounts a ON a.id = s.account_id "
+        "WHERE a.entity_id = ? AND s.statement_period LIKE ? "
+        "ORDER BY s.account_id, s.statement_period",
+        (entity_id, f"{fiscal_year}-%"),
+    ).fetchall()
+
+
+@dataclass
+class ContinuityResult:
+    """breaks: opening != prior closing; gaps: a month missing; checked: pairs compared."""
+
+    breaks: list[dict] = field(default_factory=list)
+    gaps: list[dict] = field(default_factory=list)
+    checked: int = 0
+
+
+def find_continuity(conn, entity_id: str, fiscal_year: int) -> ContinuityResult:
+    """Per-account opening(N) vs closing(N-1) for one fiscal year (read-only)."""
+    res = ContinuityResult()
+    prev: dict[str, tuple[str, Decimal | None]] = {}
+    # Seed with the prior year's December so the January opening can be verified.
+    prior_dec = [
+        r for r in _snapshots(conn, entity_id, fiscal_year - 1)
+        if r[2] == f"{fiscal_year - 1}-12"
+    ]
+    for aid, _typ, per, _beg, end in prior_dec:
+        prev[aid] = (per, _dec(end))
+    for aid, typ, per, beg, end in _snapshots(conn, entity_id, fiscal_year):
+        if aid in prev:
+            pper, pend = prev[aid]
+            b = _dec(beg)
+            if _next_period(pper) != per:
+                res.gaps.append({"account_id": aid, "account_type": typ,
+                                 "from_period": pper, "to_period": per})
+            elif b is not None and pend is not None:
+                res.checked += 1
+                diff = (b - pend).quantize(Decimal("0.01"))
+                if abs(diff) > TOLERANCE:
+                    res.breaks.append({"account_id": aid, "account_type": typ, "period": per,
+                                       "opening_minus_prior_closing": str(diff)})
+        prev[aid] = (per, _dec(end))
+    return res
+
+
+def list_discontinuities(entity_id: str, fiscal_year: int) -> list[dict]:
+    """Per-account continuity breaks for a fiscal year. Report only; writes nothing."""
+    from ledger_agent.core.database import get_conn
+
+    with get_conn() as conn:
+        return find_continuity(conn, entity_id, fiscal_year).breaks

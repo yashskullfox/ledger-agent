@@ -209,17 +209,36 @@ class TestPriorityRules:
         )
 
     def test_irs_usataxpymt_classified_5040(self, coa_entries, db):
-        """IRS EFTPS USATAXPYMT = Form 941 quarterly payroll tax → 5040, not 3040/5050."""
+        """C-05: IRS USATAXPYMT with a 941/940 payroll cue -> 5040 (deductible)."""
         from ledger_agent.core.intelligence.classifier import classify_transaction
         txn = self._make_txn(
-            "ACH CORP DEBIT USATAXPYMT IRS ENTITY_A CUSTOMER ID acct_****1234",
+            "ACH CORP DEBIT USATAXPYMT IRS 941 ENTITY_A CUSTOMER ID acct_****1234",
             "-238.68",
         )
         result = classify_transaction(txn, coa_entries)
-        assert result.coa_code == "5040", (
-            f"IRS USATAXPYMT from LLC account must be 5040 Payroll Tax, got {result.coa_code} — "
-            "pass-through LLC has no entity income tax; EFTPS deposits are Form 941 payroll tax"
+        assert result.coa_code == "5040"
+
+    def test_irs_usataxpymt_without_cue_is_ambiguous(self, coa_entries, db):
+        """C-05: no payroll / 1040-ES cue -> suspense 9999 + tax_payment_ambiguous."""
+        from ledger_agent.core.intelligence.classifier import classify_transaction
+        txn = self._make_txn(
+            "ACH CORP DEBIT USATAXPYMT IRS ENTITY_A CUSTOMER ID acct_****1234", "-238.68"
         )
+        result = classify_transaction(txn, coa_entries)
+        assert result.coa_code == "9999"
+        assert "tax_payment_ambiguous" in result.tags
+
+    def test_usataxpymt_1040es_is_owner_draw(self, coa_entries, db):
+        from ledger_agent.core.intelligence.classifier import classify_transaction
+        txn = self._make_txn("USATAXPYMT IRS 1040ES PARTNER_1", "-500.00")
+        assert classify_transaction(txn, coa_entries).coa_code == "3040"
+
+    def test_state_ptet_is_5045_and_tagged(self, coa_entries, db):
+        from ledger_agent.core.intelligence.classifier import classify_transaction
+        txn = self._make_txn("ACH DEBIT MO-PTE DEPT OF REVENUE ENTITY_A", "-900.00")
+        result = classify_transaction(txn, coa_entries)
+        assert result.coa_code == "5045"
+        assert "ptet_payment" in result.tags
 
     def test_vendor_refund_keeps_expense_code(self, coa_entries, db, monkeypatch):
         """C-01: an inflow from an expense vendor is a refund on the same code (contra)."""
@@ -266,17 +285,14 @@ class TestPriorityRules:
 
 class TestLocalBackend:
     def test_classifies_irs(self):
-        # V7 fix: USATAXPYMT / IRS estimated-tax payments for a pass-through
-        # LLC (Form 1065 filer) are partner draws, NOT a P&L tax expense.
-        # They must map to COA 3040 (Members Distributions / Owner Draws).
+        # C-05 / D3: a 1040-ES cue is a partner draw (3040); without a cue the
+        # payment is ambiguous (9999, never auto-booked); never 5050.
         from ledger_agent.core.intelligence.ai_backend.local_backend import LocalBackend
         backend = LocalBackend()
-        result = backend.classify_transaction("IRS USATAXPYMT", -72.95)
-        assert result["coa_code"] == "3040", (
-            "IRS USATAXPYMT must classify as Members Distributions (3040), "
-            "not Federal Income Tax Expense (5050) — ENTITY_A is a pass-through"
-        )
+        result = backend.classify_transaction("IRS USATAXPYMT 1040ES", -72.95)
+        assert result["coa_code"] == "3040"
         assert result["confidence"] >= 0.5
+        assert backend.classify_transaction("IRS USATAXPYMT", -72.95)["coa_code"] == "9999"
 
     def test_classifies_quickbooks(self):
         from ledger_agent.core.intelligence.ai_backend.local_backend import LocalBackend
