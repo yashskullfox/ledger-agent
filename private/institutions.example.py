@@ -42,4 +42,6 @@ BROKER_Z = {"detect": []}                            # broker_z
 
 # Last 4 digits of the owners' OWN accounts at the brokerage; transfers to these are
 # owner draws (3040). Real values only in private/institutions.py.
-OWNER_DRAW_ACCOUNTS = {"last4": []}
+# Optional "partner_by_last4": map an owner account's last 4 digits to partner_1 / partner_2;
+# real values only in private/institutions.py.
+OWNER_DRAW_ACCOUNTS = {"last4": [], "partner_by_last4": {}}

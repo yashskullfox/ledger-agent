@@ -84,6 +84,13 @@ class ScheduleK1:
     dividend_income: Decimal = Decimal("0")
     interest_income: Decimal = Decimal("0")
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
+    # R-05: net owner draws / distributions (coa 3040) for the year.  Transactions carry no
+    # partner attribution, so the entity total is allocated by capital_pct (remainder cent to
+    # the last partner) and labelled as such.  OWNER NOTE: actual per-partner cash paid is not
+    # recorded; replace with attributed amounts if the data ever carries them.
+    distributions: Decimal = Decimal("0")
+    distributions_entity_total: Decimal = Decimal("0")
+    distributions_basis: str = "allocated_by_capital_pct"
 
     @property
     def ownership_pct(self) -> Decimal:
@@ -572,47 +579,17 @@ def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> F
             raise ValueError(f"through_period {through_period!r} outside fiscal year {fiscal_year}.")
         txns = [t for t in txns if (t.statement_period or "") <= through_period]
 
-    income = Decimal("0")
-    deductions = Decimal("0")
-    cogs = Decimal("0")
-    inv_interest = Decimal("0")
-    net_stcg = Decimal("0")
-    dividends = Decimal("0")
-    interest = Decimal("0")
+    # R-06: one shared P&L (accounting/pnl.py) also feeds the balance sheet.
+    from ledger_agent.core.accounting.pnl import compute_pnl
 
-    stcg_gain = {"4010"}
-    stcg_loss = {"5070"}
-    div_codes = {"4021"}
-    int_codes = {"4031", "4040"}
-    cogs_codes = {"5061"}  # Office/Shipping treated as COGS (Form 1065 line 2)
-    sched_k_interest = {"5030"}  # Margin interest → Schedule K line 13b (not a deduction)
-    equity_draw_codes = {"5050"}  # Federal tax payments → partner draws (3040), not deductions
-
-    for t in txns:
-        if t.is_transfer or not t.coa_code:
-            continue
-        amt = Decimal(str(t.amount))
-        code = t.coa_code
-        if code in stcg_gain:
-            net_stcg += amt
-        elif code in stcg_loss:
-            net_stcg += amt
-        elif code in div_codes:
-            dividends += amt
-        elif code in int_codes:
-            interest += amt
-        elif code in LTCG_CODES:
-            pass  # long-term gains/losses → Schedule K line 9a via _compute_net_ltcg only
-        elif code.startswith("4"):
-            income += amt
-        elif code in cogs_codes:
-            cogs -= amt  # amt is negative for expenses; refunds (positive) reduce COGS
-        elif code in sched_k_interest:
-            inv_interest -= amt
-        elif code in equity_draw_codes:
-            pass  # treated as equity draw, excluded from Form 1065 deductions
-        elif code.startswith("5"):
-            deductions -= amt  # expenses are negative; refunds (positive) reduce deductions
+    pnl = compute_pnl(txns)
+    income = pnl.revenue
+    deductions = pnl.deductions
+    cogs = pnl.cogs
+    inv_interest = pnl.inv_interest
+    net_stcg = pnl.stcg
+    dividends = pnl.dividends
+    interest = pnl.interest_income
 
     # W16: apply wash-sale disallowances. Preference order:
     #   1. private/wash_sale_adjustments.csv  (authoritative — from 1099-B)
@@ -631,7 +608,7 @@ def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> F
 
     gross_pft = income - cogs
     ordinary = gross_pft - deductions
-    net_ltcg = _compute_net_ltcg(txns)
+    net_ltcg = pnl.ltcg
     if ws_short:
         net_stcg += ws_short
         log.info("W16 wash-sale disallowance applied: +%s to net_stcg", ws_short)
@@ -662,17 +639,79 @@ def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> F
     return f
 
 
-def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
-    f = generate_form_1065(fiscal_year)
+def _allocate_exact(
+    total: Decimal, pcts: dict[str, Decimal], *, exact: bool
+) -> dict[str, Decimal]:
+    """Split ``total`` by ``pcts`` in whole cents.
 
+    Deterministic order: partner keys sorted ascending; every partner but the last is
+    rounded to the cent, and the LAST partner takes the remainder so the parts sum to
+    ``total`` (rounded to the cent) exactly.  When ``exact`` is False (percentages do not
+    do not total one, a configuration error the self-audit reports) plain per-partner rounding
+    is used so the mismatch stays visible instead of being absorbed.
+    """
+    cent = Decimal("0.01")
+    keys = sorted(pcts)
+    out = {k: (total * pcts[k]).quantize(cent) for k in keys}
+    if exact and keys:
+        out[keys[-1]] = total.quantize(cent) - sum((out[k] for k in keys[:-1]), Decimal("0"))
+    return out
+
+
+def _allocate_distributions(
+    fiscal_year: int, total: Decimal, cap_map: dict[str, Decimal], cap_exact: bool
+) -> tuple[dict[str, Decimal], str]:
+    """C-17: split the year's 3040 total across partners, preferring attribution.
+
+    Rows tagged ``partner:<id>`` (known partner) go to that partner exactly; the
+    untagged remainder is allocated by ``capital_pct`` (R-05 penny rule).  Parts sum to
+    ``total``.  Basis: ``attributed`` / ``partially_attributed`` / ``allocated_by_capital_pct``.
+    """
+    from ledger_agent.core.intelligence.owner_draws import partner_tag
+
+    cent = Decimal("0.01")
+    tagged = {k: Decimal("0") for k in cap_map}
+    n_tagged = n_rows = 0
+    for t in _transactions_for_year(fiscal_year):
+        if t.is_transfer or t.coa_code != "3040":
+            continue
+        n_rows += 1
+        pid = partner_tag(t)
+        if pid in tagged:
+            tagged[pid] -= Decimal(str(t.amount))
+            n_tagged += 1
+    if n_tagged == 0:
+        return _allocate_exact(total, cap_map, exact=cap_exact), "allocated_by_capital_pct"
+    tagged = {k: v.quantize(cent) for k, v in tagged.items()}
+    rest = total.quantize(cent) - sum(tagged.values(), Decimal("0"))
+    if n_tagged == n_rows and rest == 0:
+        return tagged, "attributed"
+    alloc = _allocate_exact(rest, cap_map, exact=cap_exact)
+    out = {k: tagged[k] + alloc[k] for k in cap_map}
+    return out, ("attributed" if n_tagged == n_rows else "partially_attributed")
+
+
+def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
     # Re-read PARTNERS each call so env-var overrides are picked up at runtime
     partners = _build_partners()
     key = partner_id.lower().strip()
+    if key not in partners:
+        # Fixed message: never echo the caller's value.
+        raise ValueError("Unknown partner_id")
+    name, capital_pct, pl_pct = partners[key]
+    f = generate_form_1065(fiscal_year)
 
-    if key in partners:
-        name, capital_pct, pl_pct = partners[key]
-    else:
-        name, capital_pct, pl_pct = partner_id, Decimal("1.00"), Decimal("1.00")
+    tol = Decimal("0.0001")
+    pl_map = {k: v[2] for k, v in partners.items()}
+    cap_map = {k: v[1] for k, v in partners.items()}
+    pl_exact = abs(sum(pl_map.values(), Decimal("0")) - 1) <= tol
+    cap_exact = abs(sum(cap_map.values(), Decimal("0")) - 1) <= tol
+
+    def share(total: Decimal) -> Decimal:
+        return _allocate_exact(total, pl_map, exact=pl_exact)[key]
+
+    draws = _owner_distributions_total(fiscal_year)
+    dist_map, dist_basis = _allocate_distributions(fiscal_year, draws, cap_map, cap_exact)
 
     return ScheduleK1(
         fiscal_year=fiscal_year,
@@ -680,12 +719,173 @@ def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
         partner_name=name,
         capital_pct=capital_pct,
         profit_loss_pct=pl_pct,
-        ordinary_income_loss=(f.ordinary_business_income * pl_pct).quantize(Decimal("0.01")),
-        net_stcg=(f.net_short_term_capital_gain * pl_pct).quantize(Decimal("0.01")),
-        net_ltcg=(f.net_long_term_capital_gain * pl_pct).quantize(Decimal("0.01")),
-        dividend_income=(f.dividend_income * pl_pct).quantize(Decimal("0.01")),
-        interest_income=(f.interest_income * pl_pct).quantize(Decimal("0.01")),
+        ordinary_income_loss=share(f.ordinary_business_income),
+        net_stcg=share(f.net_short_term_capital_gain),
+        net_ltcg=share(f.net_long_term_capital_gain),
+        dividend_income=share(f.dividend_income),
+        interest_income=share(f.interest_income),
+        distributions=dist_map[key],
+        distributions_entity_total=draws.quantize(Decimal("0.01")),
+        distributions_basis=dist_basis,
     )
+
+
+def _equity_rollforward_components(fiscal_year: int, bs=None):
+    """R-04: components of the year's equity roll-forward, or ``(None, reason)``.
+
+    opening = prior-year-end assets - liabilities (balance-sheet builder, prior year's best
+    snapshot period); NI is the balance sheet's own NI (R-06 will unify it with the 1065);
+    contributions = 3010 rows for the year; distributions = R-05's 3040 total (positive);
+    closing = year-end assets - liabilities.  Read-only; no change to how RE is computed.
+    """
+    from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
+
+    entity, periods = _entity_and_periods(fiscal_year)
+    if not periods:
+        return None, "No statement data for this year."
+    prior = _best_snapshot_period(fiscal_year - 1)
+    if not prior:
+        return None, "No prior-year balance data to open from."
+    opening_bs = BalanceSheetBuilder(entity.id, prior).build()
+    if not opening_bs.coverage["consumed_snapshots"]:
+        return None, "No prior-year balance data to open from."
+    if bs is None:
+        last = _best_snapshot_period(fiscal_year) or periods[-1]
+        bs = BalanceSheetBuilder(entity.id, last, pl_periods=periods).build()
+    contributions = sum(
+        (Decimal(str(t.amount)) for t in _transactions_for_year(fiscal_year)
+         if t.coa_code == "3010"),
+        Decimal("0"),
+    )
+    cent = Decimal("0.01")
+    opening = (opening_bs.total_assets - opening_bs.total_liabilities).quantize(cent)
+    closing = (bs.total_assets - bs.total_liabilities).quantize(cent)
+    ni = bs.net_income.quantize(cent)
+    contributions = contributions.quantize(cent)
+    distributions = _owner_distributions_total(fiscal_year).quantize(cent)
+    unrealised, method = _unrealised_market_movement(
+        entity.id, prior, _best_snapshot_period(fiscal_year) or periods[-1], fiscal_year
+    )
+    unrealised = unrealised.quantize(cent)
+    expected = opening + ni + contributions - distributions + unrealised
+    return {
+        "opening_equity": opening, "net_income": ni, "contributions": contributions,
+        "distributions": distributions, "unrealised_market_movement": unrealised,
+        "unrealised_method": method, "expected_closing": expected,
+        "closing_equity": closing, "unexplained": (closing - expected).quantize(cent),
+    }, ""
+
+
+def _unrealised_market_movement(
+    entity_id: str, opening_period: str, closing_period: str, fiscal_year: int
+) -> tuple[Decimal, str]:
+    """R-11: the year's unrealised market movement on brokerage holdings.
+
+    ``cost_basis`` method (every position at both period-ends has a cost basis): change in
+    the positions' unrealised gain (market value - cost basis), i.e. (end MV - start MV)
+    - (buys at cost - cost basis of sells).  Realised gains are already in NI (4010/4011/
+    5070/5075 rows), so a sale moves value out of "unrealised" without double counting.
+    ``approximate`` method (a position lacks cost basis): change in brokerage net asset
+    value (gross - margin loan) minus EVERY row booked in the brokerage accounts for the
+    year (realised P&L, income, transfers in/out), so what is left is value change that no
+    row explains.  ``none``: no brokerage data.  A missing snapshot counts as zero, matching
+    how the balance sheet treats it.  Read-only.
+    """
+    from ledger_agent.core.database import AccountRepo, PositionRepo, SnapshotRepo
+    from ledger_agent.core.models import AccountType
+
+    zero = Decimal("0")
+    accts = [a for a in AccountRepo.list_for_entity(entity_id)
+             if a.account_type in (AccountType.BROKERAGE, AccountType.MARGIN)]
+    if not accts:
+        return zero, "none"
+    ids = {a.id for a in accts}
+    rows_sum: dict[str, Decimal] = {i: zero for i in ids}
+    for t in _transactions_for_year(fiscal_year):
+        if t.account_id in ids:
+            rows_sum[t.account_id] += Decimal(str(t.amount))
+
+    def nav(snap) -> Decimal:
+        if snap is None:
+            return zero
+        gross = snap.gross_asset_value or snap.ending_balance
+        return gross + (snap.margin_balance or zero)  # margin balance is stored negative
+
+    total = zero
+    seen = False
+    all_cost = True
+    for a in accts:
+        s0 = SnapshotRepo.get(a.id, opening_period)
+        s1 = SnapshotRepo.get(a.id, closing_period)
+        if s0 is None and s1 is None:
+            continue
+        seen = True
+        pos0 = PositionRepo.list_for_period(a.id, opening_period) if s0 else []
+        pos1 = PositionRepo.list_for_period(a.id, closing_period) if s1 else []
+        allp = pos0 + pos1
+        if allp and all(p.cost_basis is not None for p in allp):
+            total += (sum((p.market_value - p.cost_basis for p in pos1), zero)
+                      - sum((p.market_value - p.cost_basis for p in pos0), zero))
+        else:
+            all_cost = False
+            total += nav(s1) - nav(s0) - rows_sum[a.id]
+    if not seen:
+        return zero, "none"
+    return total, ("cost_basis" if all_cost else "approximate")
+
+
+def partner_capital_rollforward(fiscal_year: int) -> dict | None:
+    """R-04 Schedule M-2-style partner capital roll-forward (additive helper).
+
+    Beginning capital by ``capital_pct``; + NI by ``profit_loss_pct``; + contributions by
+    ``capital_pct`` (rows carry no partner); - distributions by ``capital_pct`` (R-05);
+    + unrealised market movement by ``profit_loss_pct`` (R-11, follows
+    profit sharing; it is not yet realised income) = ending.  Each column is allocated exactly (remainder cent to the last partner), so
+    the partner columns sum to the entity roll-forward.  ``unexplained`` is the entity-level
+    amount NOT attributed to any partner.  Returns None when there is no prior-year data.
+    """
+    comp, _reason = _equity_rollforward_components(fiscal_year)
+    if comp is None:
+        return None
+    partners = _build_partners()
+    tol = Decimal("0.0001")
+    cap_map = {k: v[1] for k, v in partners.items()}
+    pl_map = {k: v[2] for k, v in partners.items()}
+    cap_exact = abs(sum(cap_map.values(), Decimal("0")) - 1) <= tol
+    pl_exact = abs(sum(pl_map.values(), Decimal("0")) - 1) <= tol
+    begin = _allocate_exact(comp["opening_equity"], cap_map, exact=cap_exact)
+    ni = _allocate_exact(comp["net_income"], pl_map, exact=pl_exact)
+    contrib = _allocate_exact(comp["contributions"], cap_map, exact=cap_exact)
+    dist, dist_basis = _allocate_distributions(
+        fiscal_year, comp["distributions"], cap_map, cap_exact
+    )
+    unreal = _allocate_exact(comp["unrealised_market_movement"], pl_map, exact=pl_exact)
+    rows = {}
+    for k in sorted(partners):
+        rows[k] = {
+            "beginning_capital": begin[k], "net_income_share": ni[k],
+            "contributions": contrib[k], "distributions": dist[k],
+            "unrealised_market_movement": unreal[k],
+            "ending_capital": begin[k] + ni[k] + contrib[k] - dist[k] + unreal[k],
+        }
+    return {
+        "fiscal_year": fiscal_year,
+        "partners": rows,
+        "entity": {k: v for k, v in comp.items()},
+        "basis": {"beginning": "capital_pct", "net_income": "profit_loss_pct",
+                  "contributions": "capital_pct", "distributions": dist_basis,
+                  "unrealised_market_movement": "profit_loss_pct"},
+    }
+
+
+def _owner_distributions_total(fiscal_year: int) -> Decimal:
+    """Net owner draws for the year as a positive number (coa 3040, non-transfer rows)."""
+    total = Decimal("0")
+    for t in _transactions_for_year(fiscal_year):
+        if t.is_transfer or t.coa_code != "3040":
+            continue
+        total -= Decimal(str(t.amount))
+    return total
 
 
 def record_pte_payment(

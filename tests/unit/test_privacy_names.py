@@ -247,12 +247,15 @@ def test_missing_db_env_only_and_not_created(tmp_path, monkeypatch):
     assert not missing.parent.exists()
 
 
-def test_unreadable_db_falls_back_to_env(tmp_path, monkeypatch):
+def test_unreadable_db_fails_closed_in_egress_but_env_in_log(tmp_path, monkeypatch):
+    # P-17: intended change — egress scopes block; the log scope uses env names.
     bad = tmp_path / "bad.db"
     bad.write_bytes(b"not a sqlite database at all" * 10)
     monkeypatch.setenv("FI_DB_PATH", str(bad))
     monkeypatch.setenv("FI_PARTNER_1_NAME", PARTNER)
-    out, _ = redact(f"Draw {PARTNER}", scope="ai_classification")
+    with pytest.raises(PrivacyLeakError):
+        redact(f"Draw {PARTNER}", scope="ai_classification")
+    out, _ = redact(f"Draw {PARTNER}", scope="log")
     assert "testpartner" not in out.casefold()
 
 

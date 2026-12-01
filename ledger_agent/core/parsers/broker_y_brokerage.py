@@ -20,7 +20,7 @@ from ledger_agent.core.models import (
     Transaction,
     TransactionType,
 )
-from ledger_agent.core.parsers.base import BaseStatementParser
+from ledger_agent.core.parsers.base import BaseStatementParser, normalize_instrument
 from ledger_agent.core.parsers.registry import ParserRegistry
 
 try:
@@ -255,7 +255,7 @@ class BrokerYBrokerageParser(BaseStatementParser):
 
         positions = []
         for m in self._HOLDING_RE.finditer(text):
-            name, symbol = m.group(1).strip(), m.group(2)
+            name, symbol = m.group(1).strip(), normalize_instrument(m.group(2))
             qty = self.parse_amount(m.group(3))
             price = self.parse_amount(m.group(4))
             mv = self.parse_amount(m.group(5))
@@ -342,7 +342,9 @@ class BrokerYBrokerageParser(BaseStatementParser):
                         self._add_gl(by_term, gl_m)
 
             first_word = desc_raw.split()[0] if desc_raw else "UNKNWN"
-            symbol = first_word[:6].upper()
+            symbol = normalize_instrument(desc_raw)  # C-18: option ticker if an option
+            if symbol == " ".join(desc_raw.split()):
+                symbol = first_word[:6].upper()
 
             for term, net_gl in by_term.items():
                 if net_gl == 0:

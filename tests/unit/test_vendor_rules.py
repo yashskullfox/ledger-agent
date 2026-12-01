@@ -92,8 +92,8 @@ POSITIVES = [
     ("TWITTER ADS", "5031"),
     ("TWITTER ONLINE ADS", "5031"),
     ("GOOGLE ADS 0000", "5031"),
-    ("IRS USATAXPYMT", "3040"),
-    ("IRS TREAS 310", "3040"),
+    ("IRS USATAXPYMT", "9999"),  # C-05: no payroll / 1040-ES cue -> review
+    ("IRS TREAS 310", "9999"),  # C-05: ambiguous federal payment
     ("STATE TAX PAYMENT", "5055"),
     ("DEPT OF REVENUE", "5055"),
     ("GUSTO PAYROLL", "5021"),
@@ -205,4 +205,5 @@ def test_zero_amount_applies_no_sign_filter():
 @pytest.mark.parametrize("amount", [OUT, IN])
 def test_transfer_and_equity_rules_ignore_sign(amount):
     assert _code("TRANSFER TO CREDIT CARD", amount) == "9000"
-    assert _code("IRS USATAXPYMT", amount) == "3040"
+    # C-05: an outflow without a cue is ambiguous (9999); an inflow keeps the draw rule
+    assert _code("IRS USATAXPYMT", amount) == ("9999" if amount < 0 else "3040")

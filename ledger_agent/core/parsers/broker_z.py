@@ -20,7 +20,7 @@ from ledger_agent.core.models import (
     Transaction,
     TransactionType,
 )
-from ledger_agent.core.parsers.base import BaseStatementParser
+from ledger_agent.core.parsers.base import BaseStatementParser, normalize_instrument
 from ledger_agent.core.parsers.registry import ParserRegistry
 
 try:
@@ -344,7 +344,7 @@ class BrokerZParser(BaseStatementParser):
                 if cm:
                     group_codes.update(cm.group(1).upper().split(";"))
             if tm:
-                symbol = tm.group(1)
+                symbol = normalize_instrument(tm.group(1))
                 try:
                     realized_pl = Decimal(tm.group(8).replace(",", ""))
                 except Exception:
@@ -366,7 +366,7 @@ class BrokerZParser(BaseStatementParser):
                 codes_for_total, group_codes = group_codes, set()
             om = self._OPTION_TRADE_TOTAL_RE.match(stripped)
             if om:
-                symbol = om.group("symbol")
+                symbol = normalize_instrument(om.group("symbol"))
                 try:
                     realized_pl = Decimal(
                         om.group("realized_pl").replace(",", "").replace("--", "0")
@@ -387,7 +387,7 @@ class BrokerZParser(BaseStatementParser):
 
         if not trades:
             for m in self._TRADE_RE.finditer(section):
-                symbol = m.group(1)
+                symbol = normalize_instrument(m.group(1))
                 trade_date = self.parse_date(m.group(2))
                 try:
                     realized_pl = Decimal(m.group(5).replace(",", ""))
@@ -446,7 +446,7 @@ class BrokerZParser(BaseStatementParser):
         detailed_matches = list(self._POSITION_DETAIL_RE.finditer(section))
         if detailed_matches:
             for m in detailed_matches:
-                symbol = m.group("symbol").strip()
+                symbol = normalize_instrument(m.group("symbol"))
                 try:
                     qty = Decimal(m.group("qty").replace(",", ""))
                     price = Decimal(m.group("close_price").replace(",", ""))
@@ -482,7 +482,7 @@ class BrokerZParser(BaseStatementParser):
 
         # Fallback to legacy 5-column format
         for m in self._POSITION_RE.finditer(section):
-            symbol = m.group(1)
+            symbol = normalize_instrument(m.group(1))
             name = m.group(2).strip()
             try:
                 qty = Decimal(m.group(3).replace(",", ""))

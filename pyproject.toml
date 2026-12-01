@@ -81,7 +81,6 @@ all = [
 ]
 
 [project.scripts]
-fi = "main:main"
 ledger = "ledger_agent.cli.main:app"
 ledger-agent-mcp = "ledger_agent.mcp.server:main"
 

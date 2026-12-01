@@ -101,11 +101,11 @@ Dividends
         trades = parser._parse_trades(text, "2026-01", 2026)
         # Trades with P/L == 0 (OPT1) are filtered out; OPT2 and OPT3 are retained
         assert len(trades) == 2
-        assert trades[0].symbol == "OPT2 20FEB26 18 P"
+        assert trades[0].symbol == "OPT2 260220 P 18"
         assert trades[0].gain_loss == Decimal("243.00")
         assert trades[0].settlement_date == date(2026, 1, 5)
 
-        assert trades[1].symbol == "OPT3 20MAR26 17 C"
+        assert trades[1].symbol == "OPT3 260320 C 17"
         assert trades[1].gain_loss == Decimal("2783.16")
         assert trades[1].settlement_date == date(2026, 1, 13)
         assert sum(t.gain_loss for t in trades) == Decimal("3026.16")
@@ -136,7 +136,7 @@ Net Stock Position Summary
 
         assert len(stock_positions) == 2
         assert len(option_positions) == 1
-        assert option_positions[0].symbol == "OPT1 17JUL26 30 C"
+        assert option_positions[0].symbol == "OPT1 260717 C 30"
         assert option_positions[0].market_value == Decimal("3500.00")
 
     def test_parse_interest_credit_and_debit(self):

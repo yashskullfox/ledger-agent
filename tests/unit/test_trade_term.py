@@ -175,10 +175,10 @@ def test_broker_z_option_total_uses_detail_row_codes(monkeypatch):
         "Total OPTC 20MAR26 17 C 0 250.00 -3.00 0.00 40.00 5.00\n"  # redaction: allow
     ))
     got = {t.tags[2]: (t.coa_code, t.amount, t.tags[-1]) for t in sells}
-    assert got["OPTA 20FEB26 18 P"] == ("4011", Decimal("243.00"), "OPTA 20FEB26 18 P")
-    assert got["OPTB 20MAR26 17 C"] == ("5070", Decimal("-60.00"), "OPTB 20MAR26 17 C")
+    assert got["OPTA 260220 P 18"] == ("4011", Decimal("243.00"), "OPTA 260220 P 18")
+    assert got["OPTB 260320 C 17"] == ("5070", Decimal("-60.00"), "OPTB 260320 C 17")
     # codes from OPTB's group must not leak into OPTC's
-    assert got["OPTC 20MAR26 17 C"] == ("4010", Decimal("40.00"), "term_unknown")
+    assert got["OPTC 260320 C 17"] == ("4010", Decimal("40.00"), "term_unknown")
 
 
 def test_broker_z_layout_without_code_column_is_term_unknown(monkeypatch):

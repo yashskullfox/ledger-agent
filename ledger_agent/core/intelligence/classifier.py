@@ -28,6 +28,11 @@ import re
 from collections.abc import Callable
 from decimal import Decimal
 
+from ledger_agent.core.accounting.withholding import (
+    AMBIGUOUS_TAX_TAG,
+    PTET_TAG,
+    classify_tax_payment,
+)
 from ledger_agent.core.config import AUTO_CLASSIFY_THRESHOLD, LOCAL_CONFIDENCE_THRESHOLD
 from ledger_agent.core.database import COARepo, TransactionRepo
 from ledger_agent.core.intelligence import owner_draws
@@ -38,6 +43,7 @@ from ledger_agent.core.models import COAEntry, Transaction
 log = get_logger(__name__)
 
 UNCLASSIFIED_CODE = "9999"
+_TAX_TAGS = frozenset({PTET_TAG, AMBIGUOUS_TAX_TAG})
 UNCLASSIFIED_NAME = "Unclassified – Review Required"
 
 CLASSIFIER_VERSION = "1.1"
@@ -217,18 +223,19 @@ def classify_transaction(
         memory.remember(txn.description, txn.coa_code, txn.coa_name, False, amount=amt)
         return txn
 
-    if "USATAXPYMT" in desc_up and amt < 0:
-        txn.coa_code, txn.coa_name = "5040", "Payroll Tax Expense"
-        memory.remember(txn.description, txn.coa_code, txn.coa_name, False, amount=amt)
+    # C-05 / D3: federal / PTET tax payments routed by memo cues.
+    tax_route = classify_tax_payment(txn.description) if amt < 0 else None
+    if tax_route is not None:
+        txn.coa_code, txn.coa_name = tax_route.code, tax_route.name
+        if tax_route.code == UNCLASSIFIED_CODE:
+            txn.coa_name = UNCLASSIFIED_NAME
+        if tax_route.tag and tax_route.tag not in (txn.tags or []):
+            txn.tags = [*(txn.tags or []), tax_route.tag]
+        if tax_route.code != UNCLASSIFIED_CODE:
+            memory.remember(txn.description, txn.coa_code, txn.coa_name, False, amount=amt)
         return txn
 
     estimated_tax_terms = (
-        "MO-PTE",
-        "MO PTE",
-        "ESTIMATED TAX",
-        "QUARTERLY TAX",
-        "IRS TREAS",
-        "FEDERAL TAX",
         "STATE TAX",
         "DEPT OF REV",
         "DEPT OF REVENUE",
@@ -299,6 +306,13 @@ def classify_transaction(
             xfer = bool(ai_result.get("is_transfer", False))
             if candidate and (xfer or code in _CANDIDATE_BLOCKED_CODES):
                 code = ""  # the opposite-leg match decides; fall through
+            # C-16: an AI transfer verdict needs an own-account cue (term or parser
+            # flag).  Without one, 9000 is ignored (fall through to keywords /
+            # suspense) and a non-9000 code never carries is_transfer=True.
+            if not ((own_term or parser_cue) and not candidate):
+                if code == "9000":
+                    code = ""
+                xfer = False
             if _is_balance_sheet_code(code):
                 code = ""  # C-11: a transaction is never an asset / liability account
             if code and code != UNCLASSIFIED_CODE:
@@ -391,7 +405,7 @@ def classify_batch(
                 CLASSIFIER_VERSION, confidence,
                 is_transfer=xfer_flag,
             )
-            if owner_rule:
+            if owner_rule or _TAX_TAGS.intersection(txn.tags or []):
                 _persist_owner_draw_fields(txn)
 
             # R-66: emit classifier.assigned or classifier.reassigned
@@ -457,9 +471,11 @@ def suggest_classification(description: str, amount: float = 0.0) -> dict:
         from ledger_agent.core.intelligence.ai_backend import get_backend
         backend = get_backend()
         ai_result = backend.classify_transaction(description=description, amount=amount)
-        if ai_result and ai_result.get("coa_code") and not _is_balance_sheet_code(
-            ai_result.get("coa_code")
-        ):
+        ai_code = (ai_result or {}).get("coa_code")
+        # C-16: no AI 9000 without own-account wording.
+        if ai_code == "9000" and not _has_own_account_term(description.upper()):
+            ai_code = ""
+        if ai_result and ai_code and not _is_balance_sheet_code(ai_code):
             return {
                 "coa_code": ai_result.get("coa_code", ""),
                 "coa_name": ai_result.get("coa_name", ""),

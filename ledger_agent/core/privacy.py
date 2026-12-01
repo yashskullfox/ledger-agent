@@ -1499,6 +1499,9 @@ _PARTNER_ENV_RE = re.compile(r"^FI_PARTNER_\d+_NAME$")
 # DB-sourced names, cached per (db path, file fingerprint).
 _db_names_key: tuple | None = None
 _db_names: tuple[str, ...] = ()
+# P-17: True while the last DB name read FAILED although the DB file exists.
+# A failure is never cached against the file fingerprint, so the next call retries.
+_db_names_unavailable: bool = False
 
 
 def _is_word_char(ch: str) -> bool:
@@ -1567,17 +1570,19 @@ def _load_db_entity_names() -> tuple[str, ...]:
     The cache key is the DB path plus its file fingerprint, so a change of
     FI_DB_PATH or a write to the DB invalidates it.
     """
-    global _db_names_key, _db_names
+    global _db_names_key, _db_names, _db_names_unavailable
     path = _resolve_db_path_for_names()
     if path is None or not path.is_file():
+        _db_names_unavailable = False
         return ()
     key = _db_fingerprint(path)
-    if _db_names_key == key:
+    if _db_names_key == key and not _db_names_unavailable:
         return _db_names
-    # Store an empty result first so a re-entrant call (e.g. logging → redact)
-    # cannot recurse into the DB read.
-    _db_names_key, _db_names = key, ()
+    # Re-entrancy guard (logging -> redact -> DB read): while a read is in
+    # progress, nested calls see the key as cached and return the empty list.
+    _db_names_key, _db_names, _db_names_unavailable = key, (), False
     names: tuple[str, ...] = ()
+    failed = False
     try:
         import sqlite3
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
@@ -1586,20 +1591,48 @@ def _load_db_entity_names() -> tuple[str, ...]:
         finally:
             conn.close()
         names = tuple(sorted({_canonical_name(r[0]) for r in rows if r and r[0]}))
-    except Exception as exc:  # noqa: BLE001 — fail to env-only protection
+    except Exception as exc:  # noqa: BLE001
+        # A DB without an ``entities`` table has no DB names: env-only is fine.
+        # Anything else (corrupt, locked, permission) means the list is unknown.
+        if not _is_missing_entities_table(exc):
+            failed = True
         _logging.getLogger("fi.privacy").debug(
-            "protected_names: DB entity read failed (%s); using env names only",
+            "protected_names: DB entity read %s (%s)",
+            "failed" if failed else "found no entities table",
             type(exc).__name__,
         )
         names = ()
     _db_names = names
+    if failed:
+        _db_names_key = None  # do not cache a failure: retry on the next call
+        _db_names_unavailable = True
     return names
+
+
+def _is_missing_entities_table(exc: BaseException) -> bool:
+    return isinstance(exc, __import__("sqlite3").OperationalError) and (
+        "no such table" in str(exc).lower()
+    )
+
+
+def protected_names_unavailable() -> bool:
+    """True if the DB exists but its entity-name list could not be read (P-17)."""
+    _load_db_entity_names()
+    return _db_names_unavailable
+
+
+def _require_protected_names() -> None:
+    """Fail closed (category only, no values, no path) in egress scopes."""
+    if protected_names_unavailable():
+        raise PrivacyLeakError(
+            "protected_names_unavailable: entity-name list could not be read. Blocked."
+        )
 
 
 def refresh_protected_names() -> None:
     """Drop cached protected names (call after entity changes or in tests)."""
-    global _db_names_key, _db_names
-    _db_names_key, _db_names = None, ()
+    global _db_names_key, _db_names, _db_names_unavailable
+    _db_names_key, _db_names, _db_names_unavailable = None, (), False
     _compile_protected.cache_clear()
 
 
@@ -1941,6 +1974,10 @@ def redact(
     name_map: RedactionMap = {}
     name_hits = 0
     if "entity_name" in detectors:
+        if scope != "log":
+            # P-17: egress must not proceed with an unknown name list.  Raising
+            # (rather than placeholder output) keeps one behaviour with audit_egress.
+            _require_protected_names()
         text, name_map, name_hits = _redact_protected_names(text, entity_name)
 
     if "ssn" in detectors:
@@ -2134,6 +2171,8 @@ def audit_egress(payload: Any) -> None:
         ) from exc
     if acct_category:
         violations.append(acct_category)
+    # P-17: DB exists but its entity names are unreadable -> block.
+    _require_protected_names()
     # Protected entity / partner names (P-04).  Category only — never the value.
     try:
         if contains_protected_name(text_unicode):

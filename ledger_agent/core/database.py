@@ -36,7 +36,7 @@ from ledger_agent.core.models import (
 # v5: transactions.classifier_version, transactions.confidence (ARCH-27)
 # v6: transactions.classification_lock_at
 # v7: pte_payments table (W31 / T7 entity-level external PTE payments)
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _decimal(v) -> Decimal:
@@ -403,6 +403,13 @@ def init_db(db_path: Path | None = None) -> None:
                 "UPDATE transactions SET is_transfer=1 "
                 "WHERE coa_code='9000' AND (is_transfer IS NULL OR is_transfer=0)"
             )
+        if current < 9:
+            # v9 (C-05): COA 5045 State PTET (deductible); insert only if missing.
+            conn.execute(
+                "INSERT OR IGNORE INTO coa(code,name,coa_type,parent_code,description,keywords)"
+                " VALUES(?,?,?,?,?,?)",
+                _COA_5045,
+            )
         if current < SCHEMA_VERSION:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key,value) VALUES('version',?)",
@@ -411,6 +418,11 @@ def init_db(db_path: Path | None = None) -> None:
     # Seed COA once
     _seed_coa(db_path)
 
+
+_COA_5045 = (
+    "5045", "Taxes & Licenses — State PTET", "expense", "5000", "",
+    '["ptet","mo-pte","pte tax"]',
+)
 
 _DEFAULT_COA: list[tuple] = [
     # (code, name, type, parent, description, keywords_json)
@@ -457,6 +469,7 @@ _DEFAULT_COA: list[tuple] = [
     ("5040", "Payroll Tax Expense", "expense", "5000", "",
      '["payroll tax","941","940","usataxpymt","eftps"]'),
     ("5050", "Federal Income Tax Expense", "expense", "5000", "", '["federal income tax","federal tax"]'),
+    _COA_5045,
     ("5055", "State & Local Taxes", "expense", "5000", "", '["state tax","dept of rev","dept of revenue"]'),
     ("5060", "Investment Transaction Costs", "expense", "5000", "", '["transaction cost","commission"]'),
     ("5061", "Office & Shipping Supplies", "expense", "5000", "",

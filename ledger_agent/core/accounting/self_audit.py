@@ -16,9 +16,11 @@ unclassified           transactions with no / suspense COA code (9999, 5999)
 unknown_coa_codes      transactions coded with a code missing from the chart of accounts
 transfer_matching      internal transfers pair up across the entity's own accounts
 owner_draw_candidates  outgoing transfers to unlisted outside accounts (possible owner draws)
+tax_payment_ambiguous  federal tax payments with no payroll (941/940) vs 1040-ES cue (C-05)
 trade_term_unknown     realised trades whose holding term the statement did not state
 k1_allocation          partner P/L % sum to 100 % and K-1 lines sum to Form 1065
 income_consistency     balance-sheet net income vs Form 1065 book income
+equity_rollforward     opening equity + NI + contributions - distributions vs closing equity
 
 Pure module: SQLite via ``get_conn`` + other core accounting modules only.
 """
@@ -26,6 +28,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
+
+from ledger_agent.core.accounting.continuity import (  # noqa: F401
+    _dec,
+    _next_period,
+    _snapshots,
+    find_continuity,
+)
 
 TOLERANCE = Decimal("0.01")
 # Account types whose statement ending balance is fully explained by its transactions.
@@ -61,33 +70,6 @@ class AuditReport:
 _RANK = {"not_applicable": 0, "pass": 0, "warn": 1, "fail": 2}
 
 
-def _dec(v) -> Decimal | None:
-    if v is None or v == "":
-        return None
-    try:
-        return Decimal(str(v))
-    except Exception:
-        return None
-
-
-def _next_period(p: str) -> str:
-    y, m = int(p[:4]), int(p[5:7]) + 1
-    if m == 13:
-        y, m = y + 1, 1
-    return f"{y}-{m:02d}"
-
-
-def _snapshots(conn, entity_id: str, fiscal_year: int):
-    return conn.execute(
-        "SELECT s.account_id, a.account_type, s.statement_period, "
-        "       s.beginning_balance, s.ending_balance "
-        "FROM account_snapshots s JOIN accounts a ON a.id = s.account_id "
-        "WHERE a.entity_id = ? AND s.statement_period LIKE ? "
-        "ORDER BY s.account_id, s.statement_period",
-        (entity_id, f"{fiscal_year}-%"),
-    ).fetchall()
-
-
 def check_statement_tieout(conn, entity_id: str, fiscal_year: int) -> CheckResult:
     breaks, checked, skipped = [], 0, 0
     for aid, typ, per, beg, end in _snapshots(conn, entity_id, fiscal_year):
@@ -121,29 +103,8 @@ def check_statement_tieout(conn, entity_id: str, fiscal_year: int) -> CheckResul
 
 
 def check_account_continuity(conn, entity_id: str, fiscal_year: int) -> CheckResult:
-    breaks, gaps, checked = [], [], 0
-    prev: dict[str, tuple[str, Decimal | None]] = {}
-    # Seed with the prior year's December so the January opening can be verified.
-    prior_dec = [
-        r for r in _snapshots(conn, entity_id, fiscal_year - 1)
-        if r[2] == f"{fiscal_year - 1}-12"
-    ]
-    for aid, _typ, per, _beg, end in prior_dec:
-        prev[aid] = (per, _dec(end))
-    for aid, typ, per, beg, end in _snapshots(conn, entity_id, fiscal_year):
-        if aid in prev:
-            pper, pend = prev[aid]
-            b = _dec(beg)
-            if _next_period(pper) != per:
-                gaps.append({"account_id": aid, "account_type": typ,
-                             "from_period": pper, "to_period": per})
-            elif b is not None and pend is not None:
-                checked += 1
-                diff = (b - pend).quantize(Decimal("0.01"))
-                if abs(diff) > TOLERANCE:
-                    breaks.append({"account_id": aid, "account_type": typ, "period": per,
-                                   "opening_minus_prior_closing": str(diff)})
-        prev[aid] = (per, _dec(end))
+    res = find_continuity(conn, entity_id, fiscal_year)
+    breaks, gaps, checked = res.breaks, res.gaps, res.checked
     if breaks:
         status = "fail"
     elif gaps:
@@ -285,6 +246,22 @@ def check_owner_draw_candidates(txns) -> CheckResult:
     )
 
 
+def check_tax_payment_ambiguous(txns) -> CheckResult:
+    """C-05 / D3: federal tax payments whose memo does not say payroll deposit (5040,
+    deductible) or partner 1040-ES (3040, draw); they sit in suspense 9999."""
+    from ledger_agent.core.accounting.withholding import AMBIGUOUS_TAX_TAG
+
+    items = [t for t in txns if AMBIGUOUS_TAX_TAG in (t.tags or [])]
+    total = sum((abs(Decimal(str(t.amount))) for t in items), Decimal("0"))
+    return CheckResult(
+        "tax_payment_ambiguous", "warn" if items else "pass",
+        f"{len(items)} federal tax payment(s) could not be told apart as payroll-tax "
+        f"deposit vs partner 1040-ES (absolute total {total:.2f}); coded 9999 until reviewed.",
+        [{"account_id": t.account_id, "period": t.statement_period, "date": str(t.date),
+          "amount": str(t.amount), "coa_code": t.coa_code} for t in items],
+    )
+
+
 def check_trade_term_unknown(txns) -> CheckResult:
     """C-02: realised trades booked short-term only because the statement gave no
     holding term — a long-term lot among them would be misreported on Schedule K."""
@@ -322,12 +299,10 @@ def check_k1_allocation(fiscal_year: int, f1065) -> CheckResult:
     ):
         k_sum = sum((getattr(k, line) for k in k1s), Decimal("0"))
         diff = (k_sum - total).quantize(Decimal("0.01"))
-        # per-partner rounding can leave at most 1 cent per partner
-        if abs(diff) > Decimal("0.01") * max(len(k1s), 1):
+        # R-05: the remainder cent goes to the last partner, so this must tie exactly.
+        if diff:
             status = "fail"
             details.append({"line": line, "k1_sum_minus_1065": str(diff)})
-        elif diff:
-            details.append({"line": line, "rounding_cents": str(diff)})
     return CheckResult(
         "k1_allocation", status,
         f"{len(k1s)} partner K-1(s); allocation "
@@ -336,22 +311,62 @@ def check_k1_allocation(fiscal_year: int, f1065) -> CheckResult:
     )
 
 
-def check_income_consistency(bs, f1065) -> CheckResult:
+def check_income_consistency(
+    bs, f1065, *, wash_sale_disallowed: Decimal = Decimal("0"),
+    equity_draws: Decimal | None = None,
+) -> CheckResult:
+    """Balance-sheet NI vs 1065 book income, like with like (R-06).
+
+    By design the two differ only by (a) wash-sale disallowance, which is tax-only and
+    already inside the 1065 Schedule K lines, and (b) 5050 equity draws, an expense line
+    on the balance sheet that the 1065 excludes.  Both are normalised away here.
+    """
+    if equity_draws is None:
+        pnl = getattr(bs, "pnl", None)
+        equity_draws = pnl.equity_draws if pnl is not None else Decimal("0")
     book_1065 = (
         f1065.ordinary_business_income + f1065.net_short_term_capital_gain
         + f1065.net_long_term_capital_gain + f1065.dividend_income
         + f1065.interest_income - f1065.investment_interest_expense
+        - wash_sale_disallowed          # tax-only: not book income
     )
-    diff = (bs.net_income - book_1065).quantize(Decimal("0.01"))
+    diff = (bs.net_income + equity_draws - book_1065).quantize(Decimal("0.01"))
     status = "pass" if abs(diff) <= Decimal("1.00") else "warn"
     return CheckResult(
         "income_consistency", status,
         "Balance-sheet net income "
         + ("agrees with" if status == "pass" else "differs from")
-        + " Form 1065 book income (ordinary + Schedule K portfolio items).",
+        + " Form 1065 book income (ordinary + Schedule K portfolio items; "
+        "wash-sale disallowance and 5050 equity draws normalised).",
         [] if status == "pass" else [{"balance_sheet_minus_1065": str(diff),
-                                      "note": "wash-sale adjustments, refunds and equity-draw "
-                                              "codes are treated differently; review."}],
+                                      "note": "unexplained after normalising wash-sale and "
+                                              "equity-draw codes; review."}],
+    )
+
+
+def check_equity_rollforward(fiscal_year: int, bs=None) -> CheckResult:
+    """R-04: prior year-end equity + NI + contributions (3010) - distributions (3040)
+    must equal year-end equity (A - L).  Reports the UNEXPLAINED amount.
+
+    NI is the balance sheet's own (R-06 will unify it with the 1065 book income).
+    R-11: unrealised market movement on brokerage holdings is its own component
+    (``unrealised_method`` says ``cost_basis`` or ``approximate``), so "unexplained" holds
+    only real gaps.
+    """
+    from ledger_agent.core import api
+
+    comp, reason = api._equity_rollforward_components(fiscal_year, bs)
+    if comp is None:
+        return CheckResult("equity_rollforward", "not_applicable", reason)
+    un = comp["unexplained"]
+    ok = abs(un) <= Decimal("1.00")
+    return CheckResult(
+        "equity_rollforward", "pass" if ok else "warn",
+        "Opening equity + net income + contributions - distributions "
+        f"+ unrealised market movement ({comp['unrealised_method']}) "
+        + ("agrees with" if ok else "does NOT agree with")
+        + f" closing equity (unexplained {un}).",
+        [{k: str(v) for k, v in comp.items()}],
     )
 
 
@@ -381,9 +396,13 @@ def run_self_audit(fiscal_year: int) -> AuditReport:
     report.checks.append(check_unclassified(txns))
     report.checks.append(check_transfer_matching(txns))
     report.checks.append(check_owner_draw_candidates(txns))
+    report.checks.append(check_tax_payment_ambiguous(txns))
     report.checks.append(check_trade_term_unknown(txns))
     report.checks.append(check_k1_allocation(fiscal_year, f1065))
-    report.checks.append(check_income_consistency(bs, f1065))
+    from ledger_agent.core.accounting.wash_sale import disallowed_by_term
+    _ws = sum(disallowed_by_term(entity_id=entity.id, fiscal_year=fiscal_year), Decimal("0"))
+    report.checks.append(check_income_consistency(bs, f1065, wash_sale_disallowed=_ws))
+    report.checks.append(check_equity_rollforward(fiscal_year, bs))
 
     worst = max((_RANK[c.status] for c in report.checks), default=0)
     report.status = {0: "pass", 1: "warn", 2: "fail"}[worst]
