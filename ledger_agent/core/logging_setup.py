@@ -79,11 +79,6 @@ API_KEY_TEXT = "[REDACTED: API key detected in log message]"
 
 _guard = threading.local()
 
-# Python 3.12+: a filter may return a LogRecord that replaces the record for
-# that handler only.
-_FILTER_CAN_REPLACE = sys.version_info >= (3, 12)
-
-
 def _redact_log_text(text: str) -> str:
     """Redact one rendered log string; raises on any redaction failure.
 
@@ -112,40 +107,63 @@ def _safe_redact(text: str) -> str:
 
 
 class LogRedactionFilter(logging.Filter):
-    """Handler filter that redacts the FULLY RENDERED record before emit (P-14).
+    """Marks a handler as redacting, and redacts the FULLY RENDERED record (P-14).
+
+    ``attach(handler)`` wraps the handler's ``emit`` so every record is redacted
+    on a COPY just before the handler formats it.  The shared record is never
+    touched, on any Python version (a logging filter can only replace the record
+    on 3.12+), so other handlers (pytest ``caplog``, file handlers) still see the
+    original.  This is formatter-agnostic, so Rich tracebacks, the JSON formatter
+    and plain formatters are all covered.  The copy is redacted as follows:
 
     * message: ``record.getMessage()`` (``msg % args``) is redacted, stored in
       ``record.msg``, and ``record.args`` is cleared;
     * ``exc_info``: rendered with ``logging.Formatter().formatException``,
       redacted, stored in ``record.exc_text``; ``exc_info`` is set to ``None``
       so no handler (Rich tracebacks included) renders the live exception;
-    * ``stack_info`` and a pre-set ``exc_text``: redacted in place;
+    * ``stack_info`` and a pre-set ``exc_text``: redacted;
     * string ``extra`` fields (emitted by the JSON formatter): redacted; other
       non-scalar extras are replaced by their redacted ``str()``.
-
-    On Python 3.12+ the filter returns a redacted COPY, so only the handler it is
-    attached to emits the redacted form and other handlers (e.g. pytest's log
-    capture) still see the original record; on 3.10/3.11, where a filter cannot
-    replace the record, the record is redacted in place.
 
     Never raises and never drops a record: on a redaction error the affected part
     becomes ``REDACTION_FAILED_TEXT``.  Records logged by the redactor itself
     while it runs (``fi.privacy`` DEBUG lines) are dropped by a re-entrancy
     guard; they carry no values.
+
+    As a ``logging.Filter`` it is a marker only: ``filter()`` accepts every
+    record unchanged.
     """
 
-    def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
-        if getattr(_guard, "active", False):
-            return False  # emitted by redact() itself, while redacting
+    def filter(self, record: logging.LogRecord) -> bool:
+        return True
+
+    @staticmethod
+    def redacted_copy(record: logging.LogRecord) -> logging.LogRecord:
+        """A redacted copy of ``record``; ``record`` itself is left untouched."""
         if getattr(record, "_fi_log_redacted", False):
-            return record if _FILTER_CAN_REPLACE else True
-        target = copy.copy(record) if _FILTER_CAN_REPLACE else record
+            return record
+        target = copy.copy(record)
         _guard.active = True
         try:
-            self._redact_record(target)
+            LogRedactionFilter._redact_record(target)
         finally:
             _guard.active = False
-        return target if _FILTER_CAN_REPLACE else True
+        return target
+
+    def attach(self, handler: logging.Handler) -> None:
+        """Add this marker to ``handler`` and wrap its ``emit`` (once)."""
+        if getattr(handler, "_fi_redacting_emit", False):
+            return
+        original = handler.emit
+
+        def emit(record: logging.LogRecord) -> None:
+            if getattr(_guard, "active", False):
+                return  # emitted by redact() itself, while redacting
+            original(self.redacted_copy(record))
+
+        handler.emit = emit  # type: ignore[method-assign]
+        handler._fi_redacting_emit = True  # type: ignore[attr-defined]
+        handler.addFilter(self)
 
     @staticmethod
     def _redact_record(record: logging.LogRecord) -> None:
@@ -210,8 +228,7 @@ def install_log_redaction(logger: logging.Logger | None = None) -> None:
     for handler in target.handlers:
         if not _writes_to_stderr(handler):
             continue
-        if not any(isinstance(f, LogRedactionFilter) for f in handler.filters):
-            handler.addFilter(LogRedactionFilter())
+        LogRedactionFilter().attach(handler)
 
 
 # ── Level floor (bridge DEBUG clamp, P-14) ────────────────────────────────────
@@ -297,7 +314,7 @@ def configure_logging(level: str | None = None, fmt: str | None = None) -> None:
 
     # Redact the rendered record (message, args, traceback, stack, extras) before
     # emit (R-46 / P-14).  The filter is defined here, so attaching it cannot fail.
-    handler.addFilter(LogRedactionFilter())
+    LogRedactionFilter().attach(handler)
 
     root.addHandler(handler)
     _apply_level_floor()

@@ -279,8 +279,8 @@ def _background_init() -> None:
 def _configure_bridge_logging() -> None:
     """Set up bridge logging on stderr, which the Java process inherits (P-14).
 
-    * Every root handler gets ``LogRedactionFilter`` (message + args, traceback,
-      stack and extras are redacted after rendering); ``configure_logging``, which
+    * Every root handler gets ``LogRedactionFilter`` (its emit redacts a copy:
+      message, traceback, stack and extras; the shared record is untouched); ``configure_logging``, which
       later replaces these handlers when a core module calls ``get_logger``,
       attaches the same filter to its own handler.
     * ``FI_LOG_LEVEL=DEBUG`` is refused unless ``FI_BRIDGE_DEBUG=1`` is also set:

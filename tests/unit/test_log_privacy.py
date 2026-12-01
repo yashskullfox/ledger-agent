@@ -134,31 +134,48 @@ def test_stack_info_and_extra_redacted(capsys):
     _assert_no_pii(err)
 
 
-def test_filter_redacts_once_and_clears_exc_info():
-    record = None
+def test_redacted_copy_clears_exc_info_and_leaves_original():
     try:
         raise KeyError(DIGITS)
     except KeyError:
         record = logging.LogRecord(LOGGER, logging.DEBUG, __file__, 1,
                                    "failed for %s", (MASKED,), sys.exc_info())
     flt = LogRedactionFilter()
-    out = flt.filter(record)
-    if sys.version_info >= (3, 12):
-        # A redacted copy; the original stays intact for other handlers.
-        assert isinstance(out, logging.LogRecord) and out is not record
-        assert record.exc_info is not None
-        red = out
-    else:
-        assert out is True
-        red = record
+    assert flt.filter(record) is True  # marker only, never mutates
+    red = flt.redacted_copy(record)
+    assert red is not record
+    assert record.exc_info is not None and record.args == (MASKED,)
     assert red.exc_info is None
     assert red.args == ()
     assert "KeyError" in red.exc_text
     _assert_no_pii(red.msg + red.exc_text)
-    # Filtering an already-redacted record is a no-op.
-    again = flt.filter(red)
-    assert again is red or again is True
-    assert red.msg and red.exc_text
+    # Redacting an already-redacted record is a no-op.
+    assert flt.redacted_copy(red) is red
+
+
+def test_other_handlers_see_unmodified_record(capsys):
+    """A stderr emit must not mutate the record other handlers receive (any Python)."""
+    seen: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+
+    with _isolated_logging() as root:
+        configure_logging(level="DEBUG", fmt="rich")
+        root.addHandler(_Capture())
+        logging.getLogger(LOGGER).debug("lookup %s", MASKED, extra={"payee": PARTNER})
+        try:
+            raise ValueError(f"lookup {PARTNER} {DIGITS}")
+        except ValueError:
+            logging.getLogger(LOGGER).debug("boom %s", MASKED, exc_info=True)
+        err = capsys.readouterr().err
+    _assert_no_pii(err)
+    seen = [r for r in seen if r.name == LOGGER]
+    assert len(seen) == 2
+    assert seen[0].args == (MASKED,) and seen[0].payee == PARTNER
+    assert seen[1].exc_info is not None and seen[1].args == (MASKED,)
+    assert seen[1].msg == "boom %s"
 
 
 def test_install_log_redaction_covers_foreign_handlers(capsys):
