@@ -321,8 +321,9 @@ def test_cmd_import_confirms_before_reconcile(cli, monkeypatch):
     _entity("ent-a")
     cli.run("cmd_import", SELF_TRANSFER)
 
-    # one confirm + one reconcile per imported file, confirm first each time
-    assert events == ["confirm", "confirm-done", "reconcile"] * 2
+    # one confirm per imported file; R-10: reconcile_year only reconciles once an
+    # entity has transfer legs (file 2), and always after the confirm
+    assert events == ["confirm", "confirm-done", "confirm", "confirm-done", "reconcile"]
     # the second file's reconcile already sees both legs as confirmed transfers
     assert seen_by_reconcile[-1][OUT_DESC] == ("9000", True)
     assert seen_by_reconcile[-1][IN_DESC] == ("9000", True)

@@ -474,7 +474,8 @@ def disallowed_by_term(csv_path: Path | None = None,
         try:
             report = compute_from_ledger(entity_id, fiscal_year)
         except Exception as exc:  # noqa: BLE001 — never let this break parity
-            log.warning("wash_sale: computed path failed (%s); using $0", exc)
+            # P-18: exception type only; exception text can quote values.
+            log.warning("wash_sale: computed path failed (%s); using $0", type(exc).__name__)
             return Decimal("0"), Decimal("0")
         if report.findings:
             log.info(

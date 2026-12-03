@@ -40,6 +40,57 @@ COGS_CODES = frozenset({"5061"})
 SCHED_K_INTEREST = frozenset({"5030"})
 EQUITY_DRAW_CODES = frozenset({"5050"})
 
+# C-06: Form 1065 page 1 deduction lines.  Every deduction code lands on exactly one line;
+# a code absent from this map goes to line 20 (other deductions) and is listed by code in
+# the line-20 detail.  Line 10 (guaranteed payments) is omitted: partners take draws (C-04).
+LINE_SALARIES = "9_salaries_wages"
+LINE_REPAIRS = "11_repairs_maintenance"
+LINE_BAD_DEBTS = "12_bad_debts"
+LINE_RENT = "13_rent"
+LINE_TAXES = "14_taxes_licenses"
+LINE_INTEREST = "15_interest"
+LINE_DEPRECIATION = "16c_depreciation"
+LINE_RETIREMENT = "18_retirement_plans"
+LINE_BENEFITS = "19_employee_benefits"
+LINE_OTHER = "20_other_deductions"
+DEDUCTION_LINES = (
+    LINE_SALARIES, LINE_REPAIRS, LINE_BAD_DEBTS, LINE_RENT, LINE_TAXES, LINE_INTEREST,
+    LINE_DEPRECIATION, LINE_RETIREMENT, LINE_BENEFITS, LINE_OTHER,
+)
+DEDUCTION_LINE_MAP: dict[str, str] = {
+    "5021": LINE_SALARIES,
+    "5040": LINE_TAXES,
+    "5045": LINE_TAXES,
+    "5055": LINE_TAXES,
+    "5090": LINE_INTEREST,
+}
+# Expense codes that are NOT 1065 page-1 deductions (handled in other buckets above).
+NON_DEDUCTION_EXPENSE_CODES = (
+    STCG_LOSS | LTCG_CODES | COGS_CODES | SCHED_K_INTEREST | EQUITY_DRAW_CODES
+)
+# Expense codes deliberately defaulted to line 20 (decision recorded, not an omission).
+EXPLICIT_OTHER_CODES = frozenset(
+    {"5000", "5010", "5020", "5031", "5060", "5071", "5080", "5100", "5999"}
+)
+
+
+def deduction_lines(by_code: dict[str, Decimal]) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
+    """Split deductions by 1065 line. Returns (lines, line-20 detail by code).
+
+    Amounts are positive = expense, netted by code exactly as ``compute_pnl`` does, so
+    ``sum(lines.values())`` equals ``PnL.deductions``.
+    """
+    lines = {k: ZERO for k in DEDUCTION_LINES}
+    other: dict[str, Decimal] = {}
+    for code, amt in by_code.items():
+        if not code.startswith("5") or code in NON_DEDUCTION_EXPENSE_CODES:
+            continue
+        line = DEDUCTION_LINE_MAP.get(code, LINE_OTHER)
+        lines[line] += -amt
+        if line == LINE_OTHER:
+            other[code] = other.get(code, ZERO) - amt
+    return lines, dict(sorted(other.items()))
+
 
 @dataclass
 class PnL:

@@ -204,32 +204,21 @@ def cmd_import(pdf_path: str | None = None) -> None:
     if stmt.transactions and acct.entity_id:
         _reclassify_withholding(acct.entity_id, _statement_year(stmt))
 
-    # C-12: the C-03 transfer-candidate pass for the account's entity, after classify
-    # and before the reconcile below (so newly confirmed transfers get reconciled).
-    # Best-effort, as in api.import_statements.
+    # R-10: one core hook (transfer confirm -> PTET link -> persist reconcile).
     if stmt.transactions and acct.entity_id:
-        try:
-            from ledger_agent.core import api
-            n_confirmed = api.confirm_transfer_candidates(acct.entity_id)
-            if n_confirmed:
-                print_success(f"Confirmed {n_confirmed} internal transfer leg(s).")
-        except Exception as xfer_exc:
-            log.warning("Transfer-candidate confirmation skipped: %s", xfer_exc)
-
-    # ARCH-30 / R-09: pair transfers only within the entity that owns the imported
-    # account (not the entity picked above, which a found account may not belong to).
-    all_txns = TransactionRepo.list_for_periods(
-        [stmt.statement_period], account_ids=_entity_account_ids(acct.entity_id)
-    )
-    from ledger_agent.core.intelligence.reconciler import reconcile
-    matches, unmatched = reconcile(all_txns)
-    if matches:
-        # R-03: persist is_reconciled on both legs of every matched pair.
-        from ledger_agent.core.intelligence.reconciler import matched_leg_ids
-        TransactionRepo.mark_reconciled(matched_leg_ids(matches))
-        print_success(f"Reconciled {len(matches)} inter-account transfer(s).")
-    if unmatched:
-        print_warning(f"{len(unmatched)} unmatched transfer(s) – see reconciliation report.")
+        from ledger_agent.core import api
+        year = _statement_year(stmt)
+        res = api.post_import(
+            [acct.entity_id], {acct.entity_id: {year}} if year else None
+        ).get(acct.entity_id, {})
+        if res.get("confirmed"):
+            print_success(f"Confirmed {res['confirmed']} internal transfer leg(s).")
+        if res.get("reconciled"):
+            print_success(f"Reconciled {res['reconciled']} inter-account transfer(s).")
+        if res.get("unmatched"):
+            print_warning(
+                f"{res['unmatched']} unmatched transfer(s) – see reconciliation report."
+            )
 
     ImportRegistry.record(str(pdf_path), stmt.parser_id, acct.id, stmt.statement_period)
     print_success(f"Import complete for {stmt.statement_period}!")

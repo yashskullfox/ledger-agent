@@ -24,6 +24,7 @@ Environment variables:
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from ledger_agent.core.config import LOCAL_CONFIDENCE_THRESHOLD as _DEFAULT_THRESHOLD
@@ -57,6 +58,19 @@ class ChainedBackend(AIBackend):
         if local_result.get("confidence", 0.0) >= self._threshold:
             local_result["source"] = "local"
             return local_result
+
+        # M-01: FI_AI_ESCALATE_UNMATCHED=0 keeps rows no local rule matched in
+        # suspense for human review instead of sending them to the remote model.
+        if local_result.get("unmatched") and os.environ.get(
+                "FI_AI_ESCALATE_UNMATCHED", "1").strip() == "0":
+            return {
+                "coa_code": "9999",
+                "coa_name": "Unclassified – Review Required",
+                "is_transfer": False,
+                "confidence": 0.20,
+                "reason": "No local rule matched; remote escalation disabled",
+                "source": "local",
+            }
 
         try:
             remote_result = self._remote.classify_transaction(description, amount, context)

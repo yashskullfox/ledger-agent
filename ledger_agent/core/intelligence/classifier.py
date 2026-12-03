@@ -31,12 +31,12 @@ from decimal import Decimal
 from ledger_agent.core.accounting.withholding import (
     AMBIGUOUS_TAX_TAG,
     PTET_TAG,
-    classify_tax_payment,
 )
 from ledger_agent.core.config import AUTO_CLASSIFY_THRESHOLD, LOCAL_CONFIDENCE_THRESHOLD
 from ledger_agent.core.database import COARepo, TransactionRepo
 from ledger_agent.core.intelligence import owner_draws
 from ledger_agent.core.intelligence.memory import get_memory
+from ledger_agent.core.intelligence.rules.loader import route_tax_payment as classify_tax_payment
 from ledger_agent.core.logging_setup import get_logger
 from ledger_agent.core.models import COAEntry, Transaction
 
@@ -471,7 +471,11 @@ def suggest_classification(description: str, amount: float = 0.0) -> dict:
     try:
         from ledger_agent.core.intelligence.ai_backend import get_backend
         backend = get_backend()
-        ai_result = backend.classify_transaction(description=description, amount=amount)
+        ai_result = backend.classify_transaction(
+            description=description,
+            amount=amount,
+            context={"coa_entries": COARepo.list_all()},  # C-09: same DB COA as classify time
+        )
         ai_code = (ai_result or {}).get("coa_code")
         # C-16: no AI 9000 without own-account wording.
         if ai_code == "9000" and not _has_own_account_term(description.upper()):

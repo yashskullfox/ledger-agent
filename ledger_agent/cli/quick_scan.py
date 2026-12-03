@@ -134,17 +134,13 @@ def cmd_quick_scan(folder: str | None = None, force: bool = False) -> None:
         for year in sorted(touched_years[entity_id]):
             _reclassify_withholding(entity_id, year)
 
-    # C-12: after every statement is in (both legs of a transfer may sit in different
-    # PDFs), run the C-03 transfer-candidate pass once per affected entity.
-    # Best-effort, as in api.import_statements.
-    for entity_id in sorted(touched_entities):
-        try:
-            from ledger_agent.core import api
-            n_confirmed = api.confirm_transfer_candidates(entity_id)
-            if n_confirmed:
-                print_info(f"Confirmed {n_confirmed} internal transfer leg(s).")
-        except Exception as xfer_exc:
-            log.warning("Transfer-candidate confirmation skipped: %s", xfer_exc)
+    # R-10: one core hook (transfer confirm -> PTET link -> persist reconcile).
+    from ledger_agent.core import api
+    results = api.post_import(sorted(touched_entities), touched_years)
+    for entity_id in sorted(results):
+        n_confirmed = results[entity_id].get("confirmed", 0)
+        if n_confirmed:
+            print_info(f"Confirmed {n_confirmed} internal transfer leg(s).")
 
     if imported_count == 0 and skipped_count == 0:
         print_error("No statements processed. Aborting report generation.")

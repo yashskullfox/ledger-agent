@@ -235,4 +235,6 @@ def test_bridge_ref_on_stderr_matches_client_message(monkeypatch, capsys):
         m = re.fullmatch(r"Internal error \(ref:([0-9a-f]{8})\)", msg)
         assert m, "unexpected client error format"
         assert f"(ref:{m.group(1)})" in captured.err
-    _assert_no_pii(captured.err)
+    # The random refs are checked above; strip them first so a short synthetic digit
+    # string (the masked tail) cannot collide with 200 random hex ids (X-13 flake).
+    _assert_no_pii(re.sub(r"\(ref:[0-9a-f]{8}\)", "(ref:)", captured.err))

@@ -241,8 +241,8 @@ def audit(event: str, **fields: Any) -> None:
     payload.update(_redact_kwargs(fields))
     _write_raw(payload)
     # Mirror to the standard logger at INFO so console viewers see it too.
-    # PrivacyFilter (logging_setup.py) will scrub a second time on the way out.
-    _log.info("audit", extra={"audit_event": event, **payload})
+    # Event name only (P-18): payload fields may carry figures; the audit file has them.
+    _log.info("audit", extra={"audit_event": event})
 
 
 def refresh_audit_log() -> str:

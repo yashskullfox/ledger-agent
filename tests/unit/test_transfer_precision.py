@@ -542,10 +542,8 @@ _PASS_NAMES = {"_confirm_transfer_candidates", "confirm_transfer_candidates"}
 
 # (file relative to the repo root, enclosing function) of every allowed call site.
 _ALLOWED_PASS_CALLERS = {
-    ("ledger_agent/core/api.py", "import_statements"),
+    ("ledger_agent/core/api.py", "post_import"),                  # R-10 single hook
     ("ledger_agent/core/api.py", "confirm_transfer_candidates"),  # C-12 public wrapper
-    ("ledger_agent/cli/commands.py", "cmd_import"),               # C-12
-    ("ledger_agent/cli/quick_scan.py", "cmd_quick_scan"),         # C-12
 }
 
 

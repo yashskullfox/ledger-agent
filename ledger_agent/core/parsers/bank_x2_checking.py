@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from ledger_agent.core.intelligence.classifier import TRANSFER_CANDIDATE_TAG
+from ledger_agent.core.intelligence.rules.loader import matches_keyword
 from ledger_agent.core.models import (
     AccountSnapshot,
     ParsedStatement,
@@ -204,7 +205,7 @@ class BankX2CheckingParser(BaseStatementParser):
         """
         up = desc.upper()
         kw = _CFG.get("intra_xfer_keywords", []) or []
-        return any(k.upper() in up for k in kw) or any(c in up for c in _OWN_ACCOUNT_CUES)
+        return matches_keyword(desc, kw) or any(c in up for c in _OWN_ACCOUNT_CUES)
 
     def _extract_section(self, text: str, start_pattern: str, end_pattern: str) -> str:
         end_m = re.search(end_pattern, text, re.IGNORECASE)

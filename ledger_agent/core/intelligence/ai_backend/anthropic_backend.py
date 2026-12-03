@@ -4,6 +4,7 @@ intelligence/ai_backend/anthropic_backend.py  –  Anthropic Claude backend
 Requires:  pip install anthropic  (or: pip install ledger-agent[anthropic])
 Env vars:
   FI_ANTHROPIC_API_KEY   Anthropic API key (ANTHROPIC_API_KEY also accepted)
+  ANTHROPIC_AUTH_TOKEN   Bearer token, used only when no API key is set
   FI_ANTHROPIC_MODEL     Model name (default: claude-haiku-5-5 — cheap/fast)
   FI_ANTHROPIC_EFFORT    output_config.effort sent with each request
                          (default: low; set to "none" to omit it, e.g. for
@@ -53,13 +54,20 @@ class AnthropicBackend(RemoteAIBackend):
 
     def __init__(self) -> None:
         anthropic = _import_anthropic()
-        from ledger_agent.core.config import ANTHROPIC_EFFORT, ANTHROPIC_MODEL, anthropic_api_key
-
-        self._client = anthropic.Anthropic(
-            api_key=anthropic_api_key(),
-            timeout=30.0,
-            max_retries=3,
+        from ledger_agent.core.config import (
+            ANTHROPIC_EFFORT,
+            ANTHROPIC_MODEL,
+            anthropic_api_key,
+            anthropic_auth_token,
         )
+
+        api_key = anthropic_api_key()
+        creds: dict[str, Any] = {"api_key": api_key}
+        if not api_key:
+            token = anthropic_auth_token()
+            if token:
+                creds = {"auth_token": token}
+        self._client = anthropic.Anthropic(timeout=30.0, max_retries=3, **creds)
         self._model = ANTHROPIC_MODEL
         self._effort = ANTHROPIC_EFFORT
         log.info("Anthropic backend initialised", extra={"model": self._model})

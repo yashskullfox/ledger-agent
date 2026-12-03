@@ -16,7 +16,7 @@ Usage
     ledger tax    [YEAR] [--no-prompt]
     ledger form1065 [YEAR]
     ledger k1 [YEAR] [--partner partner_1|partner_2]
-    ledger reconcile [YEAR]
+    ledger reconcile [YEAR] [--persist]
     ledger audit  [YEAR] [--no-prompt]
     ledger export [YEAR] [--format csv|excel|json]
     ledger --version
@@ -208,6 +208,9 @@ def cmd_form1065(args: list[str]) -> int:
         _print(f"\n[bold cyan]Form 1065 — {f.entity_name} ({f.fiscal_year})[/bold cyan]")
         _print(f"  Total Income:              ${f.total_income:>12,.2f}")
         _print(f"  Total Deductions:          ${f.total_deductions:>12,.2f}")
+        for name, amt in f.deduction_lines.items():
+            if amt:
+                _print(f"    Line {name}: ${amt:>12,.2f}")
         _print(f"  Ordinary Business Income:  ${f.ordinary_business_income:>12,.2f}")
         _print(f"  Net Short-Term Cap. Gain:  ${f.net_short_term_capital_gain:>12,.2f}")
         _print(f"  Dividend Income:           ${f.dividend_income:>12,.2f}")
@@ -360,7 +363,7 @@ def cmd_reconcile(args: list[str]) -> int:
 
     api = _import_api()
     try:
-        r = api.reconcile_year(year)
+        r = api.reconcile_year(year, persist="--persist" in args)
         status = "[green]CLEAN[/green]" if r.clean else "[red]ISSUES FOUND[/red]"
         _print(f"\n[bold]Reconciliation {year}[/bold]: {status}")
         _print(f"  Matched transfers:   {r.matched}")
