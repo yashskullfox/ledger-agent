@@ -365,7 +365,9 @@ def form1065_2025():
 def form1065_2026():
     """Compute Form 1065 for fiscal year 2026 via core API."""
     import ledger_agent.core.api as api
-    return api.generate_form_1065(2026)
+    # FY2026 is a partial year: these fixtures intentionally use provisional
+    # year-to-date figures (Q-05 completeness gate).
+    return api.generate_form_1065(2026, allow_partial=True)
 
 
 @pytest.fixture(scope="module")
@@ -611,7 +613,7 @@ class TestCrossFormParity:
         for f in (form1065_2025, form1065_2026):
             mcp_result_json = call_tool(
                 "generate_form_1065",
-                {"fiscal_year": f.fiscal_year},
+                {"fiscal_year": f.fiscal_year, "allow_partial": f.provisional},
                 allow_pii=True,
             )
             mcp_result = _json.loads(mcp_result_json)

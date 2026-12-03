@@ -5,13 +5,17 @@ No API key required.  Uses:
   1. Keyword rules (ordered from most- to least-specific)
   2. rapidfuzz WRatio fuzzy matching against known vendor names
   3. Amount-sign heuristics for fallback classification
+
+Rules match whole words only, and are sign-aware: revenue rules fire on
+inflows only, and an inflow that matches an expense rule is a refund (same
+expense code, contra-expense netting) — see ``_rule_result`` (C-01).
   4. Usage tracking for self-learning (records how often each rule fires)
 
 Self-learning:
   When a user confirms a classification interactively, the backend:
   - Increments the rule's confirmed_count
-  - Surfaces a prompt suggesting the user commit the updated memory file
-    to version control if confirmed_count crosses thresholds (3, 10, 25).
+  - Writes the updated memory file locally; it is derived from real
+    transactions and must never be committed.
 """
 from __future__ import annotations
 
@@ -20,6 +24,14 @@ import re
 from typing import Any
 
 from ledger_agent.core.intelligence.ai_backend.base import AIBackend
+from ledger_agent.core.intelligence.rules.loader import (
+    fold_accents,
+    keyword_pattern,
+    load_rules,
+    normalize,
+    raw_rules,
+    route_tax_payment,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -34,83 +46,101 @@ _INTRA_XFER_KEYWORDS: list[str] = _BANK_X_CFG.get("intra_xfer_keywords", [])
 
 # Each tuple: (regex_pattern, coa_code, coa_name, is_transfer)
 # Listed most-specific first.
+#
+# C-01 word boundaries: every vendor / keyword is wrapped in letter boundaries
+# (``_w``) so "AWS" no longer matches "DRAWS", "UPS" no longer matches "GROUPS",
+# "IRS" no longer matches "THEIRS" and "TAXI" no longer matches "TAXIDERMY".
+# A *letter* boundary is used rather than ``\b`` because bank exports glue
+# reference digits and symbols onto merchant names ("INTUIT35986178",
+# "AMAZON.COM*AB12", "GOOGLE*FI"): ``\b`` treats digits as word characters and
+# would reject "INTUIT35986178", while a digit or symbol next to the keyword is
+# no evidence of a different word.  Where a keyword is deliberately a prefix of
+# longer descriptors ("GOOGLE STO" for STORE/STORAGE, "INTUIT TRAN" for
+# TRANSACTION) only the left boundary is applied.
+#
+# Sign (C-01): rules whose code is revenue (4xxx) only fire on inflows; expense
+# rules (5xxx) on an inflow are reported as a refund (see classify_transaction).
+_NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
+_NOT_LETTER_AFTER = r"(?![^\W\d_])"
 
+
+def _w(alternatives: str) -> str:
+    """Wrap a regex alternation in letter boundaries on both sides."""
+    return f"{_NOT_LETTER_BEFORE}(?:{alternatives}){_NOT_LETTER_AFTER}"
+
+
+def _lw(alternatives: str) -> str:
+    """Left letter boundary only: the keyword may be a prefix of a longer word."""
+    return f"{_NOT_LETTER_BEFORE}(?:{alternatives})"
+
+
+# M-01: the keyword rules are data (core/intelligence/rules/<locale>.json), loaded per
+# active locale.  Institution-specific intra-bank transfer keywords stay private and
+# are matched first.
+_INTRA_XFER_RULES = [
+    (keyword_pattern(_kw), "9000", "Inter-Account Transfer", True)
+    for _kw in _INTRA_XFER_KEYWORDS
+    if _kw and _kw.strip()
+]
+
+# Uncompiled rules (all locales), read by core/privacy.py for its vendor vocabulary.
 _RULES: list[tuple[str, str, str, bool]] = [
-    # Codes and names match _DEFAULT_COA in core/database.py exactly.
-    # Listed most-specific first so the first match wins.
-
-    # Transfers (9000) — institution-specific keywords first, generic indicators next
     *[(re.escape(_kw), "9000", "Inter-Account Transfer", True) for _kw in _INTRA_XFER_KEYWORDS],
-    (r"TRANSFER\s*(IN|OUT|TO|FROM)", "9000", "Inter-Account Transfer", True),
-    (r"ZELLE\s*TO|ZELLE\s*FROM", "9000", "Inter-Account Transfer", True),
-    (r"WIRE\s*(IN|OUT|TRANSFER)", "9000", "Inter-Account Transfer", True),
-
-    # Members Distributions / Owner Draws (3040)
-    # V7 fix: USATAXPYMT / IRS estimated-tax payments are partner draws on a
-    # pass-through LLC (ENTITY_A files Form 1065) — NOT a corporate income-tax
-    # expense. Booking them as 5050 overstated operating expenses and understated
-    # equity distributions. Reclassify to COA 3040 so they appear on the equity
-    # schedule and are excluded from the income-statement expense lines.
-    (r"IRS\s*USATAXPYMT", "3040", "Members Distributions / Owner Draws", False),
-    (r"USATAXPYMT", "3040", "Members Distributions / Owner Draws", False),
-    (r"IRS\b", "3040", "Members Distributions / Owner Draws", False),
-
-    # State & Local Taxes (5055)
-    (r"STATE\s*TAX|DEPT\s*OF\s*REV", "5055", "State & Local Taxes", False),
-
-    # Payroll & Wages (5021) vs Payroll Tax (5040) — order matters: vendor rule first
-    (r"ADP\s*PAYROLL|GUSTO", "5021", "Payroll & Wages", False),
-    (r"PAYROLL\s+INTUIT|INTUIT\s+PAYROLL", "5021", "Payroll & Wages", False),  # Intuit Payroll (QuickBooks Payroll) = wages
-    (r"\bPAYROLL\b", "5040", "Payroll Tax Expense", False),
-
-    # Software & Subscriptions (5010)
-    (r"QUICKBOOKS|INTUIT(?!\s*TRAN)", "5010", "Software & Subscriptions", False),
-    (r"GOOGLE\s*(WORKSPACE|LLC|FI|STO|PAYME)(?!\s*ADS)", "5010", "Software & Subscriptions", False),
-    (r"GOOGLE\s*\*(?!\s*ADS)", "5010", "Software & Subscriptions", False),  # GOOGLE *FI, GOOGLE *YOUTUBE, etc.
-    (r"YOUTUBE|DUCKDUCKGO|IONOS|WASHPOST|I3\s*BROADBAND|I3BROADBAND|APPLE\s*INC", "5010", "Software & Subscriptions", False),
-    (r"MICROSOFT|MSFT", "5010", "Software & Subscriptions", False),
-    (r"ADOBE", "5010", "Software & Subscriptions", False),
-    (r"DROPBOX|BOX\.COM", "5010", "Software & Subscriptions", False),
-    (r"ZOOM|WEBEX|TEAMS", "5010", "Software & Subscriptions", False),
-    (r"SLACK", "5010", "Software & Subscriptions", False),
-    (r"GITHUB|GITLAB", "5010", "Software & Subscriptions", False),
-    (r"AWS|AMAZON\s*WEB\s*SERVICES|AZURE|GCP|GOOGLE\s*CLOUD", "5010", "Software & Subscriptions", False),
-
-    # Legal & Professional Fees (5071)
-    (r"INCFILE|BIZEE|REGISTERED\s*AGENT|NORTHWEST\s*REGISTERED", "5071", "Legal & Professional Fees", False),
-    (r"LEGALZOOM|ROCKET\s*LAWYER|HACKING\s*LAW|\bLAW\b|\bATTORNEY\b", "5071", "Legal & Professional Fees", False),
-
-    # Bank & Transaction Fees (5020)
-    (r"SERVICE\s*CHARGE|MONTHLY\s*FEE|BANK\s*FEE", "5020", "Bank & Transaction Fees", False),
-    (r"TRAN\s*FEE|WIRE\s*FEE|NSF\s*FEE", "5020", "Bank & Transaction Fees", False),
-    (r"INTUIT\s*TRAN", "5020", "Bank & Transaction Fees", False),
-
-    # Margin Interest Expense (5030)
-    (r"MARGIN\s*INTEREST", "5030", "Margin Interest Expense", False),
-
-    # Advertising & Marketing (5031)
-    (r"META\s*ADS|FACEBOOK\s*ADS|INSTAGRAM\s*ADS", "5031", "Advertising & Marketing", False),
-    (r"TWITTER|X\.COM\s*ADS|GOOGLE\s*ADS", "5031", "Advertising & Marketing", False),
-
-    # Office & Shipping Supplies (5061)
-    (r"OFFICE\s*DEPOT|STAPLES|AMAZON(?!\s*WEB)|SAMS\s*CLUB|SAMSCLUB|EPSON", "5061", "Office & Shipping Supplies", False),
-    (r"FEDEX|UPS|USPS", "5061", "Office & Shipping Supplies", False),
-
-    # Travel & Transportation (5100)
-    (r"DELTA|UNITED\s*AIR|SOUTHWEST|AMERICAN\s*AIR", "5100", "Travel & Transportation", False),
-    (r"UBER|LYFT|TAXI", "5100", "Travel & Transportation", False),
-    (r"MARRIOTT|HILTON|HYATT|AIRBNB", "5100", "Travel & Transportation", False),
-
-    # Revenue / income
-    (r"DIVIDEND|DIV\s*REINV", "4021", "Dividend Income", False),
-    (r"INTEREST\s*EARNED|INTEREST\s*CREDIT", "4031", "Interest Income", False),
-    (r"REALIZED\s*(GAIN|LOSS)|PROCEEDS\s*FROM\s*SALE", "4010", "Realised Trading Gains", False),
+    *raw_rules(),
 ]
 
-_COMPILED_RULES = [
-    (re.compile(pat, re.IGNORECASE), code, name, xfer)
-    for pat, code, name, xfer in _RULES
-]
+
+def _active_rules() -> list[tuple[re.Pattern[str], str, str, bool]]:
+    return [*_INTRA_XFER_RULES, *load_rules()]
+
+
+# Letter runs of a description, for word-level fuzzy matching.
+_WORD_RE = re.compile(r"[^\W\d_]+")
+
+# Revenue rules that have an expense counterpart for outflows: a realised
+# trading LOSS is 5070 (the brokerage parsers use the same pair).  Other
+# revenue rules are skipped on outflows: a reinvestment debit buys shares,
+# so it falls through to review instead.
+_OUTFLOW_COUNTERPART: dict[str, tuple[str, str]] = {
+    "4010": ("5070", "Realised Trading Losses"),
+}
+
+# Confidence for an INFLOW that matched an expense rule.  Lower than a debit
+# match (0.90) because a credit from a vendor may also be a payout, but still
+# above the default escalation threshold, so it is kept as a refund.
+_REFUND_CONFIDENCE = 0.75
+
+
+def _rule_result(
+        code: str,
+        name: str,
+        xfer: bool,
+        amount: float,
+        confidence: float,
+        reason: str,
+) -> dict[str, Any]:
+    """Build a classification result, treating expense codes on inflows as refunds.
+
+    C-01 sign rule: an inflow that matches an expense vendor (5xxx) is a refund
+    or reversal of that expense.  It keeps the expense code because the ledger's
+    convention is contra-expense netting: generate_form_1065 does
+    ``deductions -= amt`` (and ``cogs -= amt``), so a positive amount on the same
+    code REDUCES the expense.  Coding it as revenue (4020) would overstate gross
+    receipts, and Uncategorized (5999) would lose the vendor.
+    """
+    result: dict[str, Any] = {
+        "coa_code": code,
+        "coa_name": name,
+        "is_transfer": xfer,
+        "confidence": confidence,
+        "reason": reason,
+    }
+    if amount > 0 and code.startswith("5"):
+        result["refund"] = True
+        result["confidence"] = min(confidence, _REFUND_CONFIDENCE)
+        result["reason"] = f"{reason}; inflow → refund (reduces '{name}')"
+    return result
+
 
 _usage_counts: dict[str, int] = {}
 _COMMIT_THRESHOLDS = {3, 10, 25}
@@ -131,47 +161,70 @@ class LocalBackend(AIBackend):
     ) -> dict[str, Any]:
         desc_up = description.upper()
 
-        # 1. Keyword rules
-        for pattern, code, name, xfer in _COMPILED_RULES:
-            if pattern.search(desc_up):
-                _usage_counts[code] = _usage_counts.get(code, 0) + 1
-                return {
-                    "coa_code": code,
-                    "coa_name": name,
-                    "is_transfer": xfer,
-                    "confidence": 0.90,
-                    "reason": f"Matched rule pattern for '{name}'",
-                }
+        # 0. C-05 / D3: federal / PTET tax payments (outflows) route by memo cue.
+        if amount < 0:
+            tax = route_tax_payment(description)  # M-07: locale-driven cues
+            if tax is not None:
+                if tax.code == "9999":  # ambiguous: leave for review, never auto-book
+                    return {
+                        "coa_code": "9999",
+                        "coa_name": "Unclassified – Review Required",
+                        "is_transfer": False,
+                        "confidence": 0.20,
+                        "reason": "Federal tax payment without a payroll / 1040-ES cue",
+                    }
+                _usage_counts[tax.code] = _usage_counts.get(tax.code, 0) + 1
+                return _rule_result(
+                    tax.code, tax.name, False, amount, 0.90, f"Tax payment cue for '{tax.name}'"
+                )
+
+        # 1. Keyword rules (sign-aware, C-01)
+        desc_norm = normalize(description)
+        desc_fold = fold_accents(description)
+        for pattern, code, name, xfer in _active_rules():
+            if not (pattern.search(desc_norm) or pattern.search(desc_fold)):
+                continue
+            if amount < 0 and code.startswith("4"):
+                counterpart = _OUTFLOW_COUNTERPART.get(code)
+                if counterpart is None:
+                    continue  # an outflow is never income: try the next rule
+                code, name = counterpart
+            _usage_counts[code] = _usage_counts.get(code, 0) + 1
+            return _rule_result(code, name, xfer, amount, 0.90, f"Matched rule pattern for '{name}'")
 
         # 2. rapidfuzz fuzzy match against known vendor names
         try:
             from rapidfuzz import fuzz, process
 
-            from config import AUTO_CLASSIFY_THRESHOLD
+            from ledger_agent.core.config import AUTO_CLASSIFY_THRESHOLD
 
             _vendors = {
                 "INCFILE": ("5071", "Legal & Professional Fees", False),
                 "QUICKBOOKS": ("5010", "Software & Subscriptions", False),
                 "GOOGLE": ("5010", "Software & Subscriptions", False),
-                "IRS": ("5050", "Federal Income Tax Expense", False),
                 "PAYROLL": ("5021", "Payroll & Wages", False),
                 "AMAZON": ("5061", "Office & Shipping Supplies", False),
             }
-            best = process.extractOne(
-                desc_up, list(_vendors.keys()),
-                scorer=fuzz.WRatio,
-                score_cutoff=AUTO_CLASSIFY_THRESHOLD,
-            )
+            # C-01: compare whole words, not substrings. WRatio over the full
+            # description scores a short vendor found INSIDE a word ("IRS" in
+            # "FIRST", "KIRSCH") at 90; a per-word ratio still tolerates typos
+            # ("QUIKBOOKS") but needs the word itself to resemble the vendor.
+            best: tuple[str, float] | None = None
+            for word in _WORD_RE.findall(desc_up):
+                hit = process.extractOne(
+                    word, list(_vendors.keys()),
+                    scorer=fuzz.ratio,
+                    score_cutoff=AUTO_CLASSIFY_THRESHOLD,
+                )
+                if hit and (best is None or hit[1] > best[1]):
+                    best = (hit[0], hit[1])
             if best:
-                vendor, score, _ = best
+                vendor, score = best
                 code, name, xfer = _vendors[vendor]
-                return {
-                    "coa_code": code,
-                    "coa_name": name,
-                    "is_transfer": xfer,
-                    "confidence": round(score / 100, 2),
-                    "reason": f"Fuzzy match: '{vendor}' (score {score:.0f})",
-                }
+                return _rule_result(
+                    code, name, xfer, amount, round(score / 100, 2),
+                    f"Fuzzy match: '{vendor}' (score {score:.0f})",
+                )
         except ImportError:
             pass
 
@@ -182,6 +235,7 @@ class LocalBackend(AIBackend):
                 "coa_name": "Service Revenue",
                 "is_transfer": False,
                 "confidence": 0.30,
+                "unmatched": True,
                 "reason": "Positive amount → likely revenue (manual review needed)",
             }
         return {
@@ -189,6 +243,7 @@ class LocalBackend(AIBackend):
             "coa_name": "Uncategorized Expense",
             "is_transfer": False,
             "confidence": 0.20,
+            "unmatched": True,
             "reason": "No pattern matched – please classify manually",
         }
 
@@ -227,16 +282,16 @@ class LocalBackend(AIBackend):
             coa_name: str,
             is_transfer: bool,
     ) -> None:
-        """Track confirmations and nudge user to commit memory updates."""
+        """Track confirmations and log a periodic progress note."""
         _usage_counts[coa_code] = _usage_counts.get(coa_code, 0) + 1
         count = _usage_counts[coa_code]
         if count in _COMMIT_THRESHOLDS:
             try:
                 _log.info(
-                    "Classification memory tip: %d transactions confirmed under '%s'. "
-                    "Consider committing: git add data/db/classification_memory.json && "
-                    "git commit -m 'chore: update classification memory (%d rules)'",
-                    count, coa_name, count,
+                    "Classification memory: %d transactions confirmed under '%s'. "
+                    "Rules are saved locally in the data directory (gitignored; "
+                    "never commit it -- it is derived from real transactions).",
+                    count, coa_name,
                 )
             except Exception:
                 pass

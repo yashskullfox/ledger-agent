@@ -1,156 +1,115 @@
 """
-tests/unit/test_continuity.py  –  Tests for fiscal-year carry-forward continuity (ARCH-31)
+tests/unit/test_continuity.py  –  Per-account continuity, report only (R-02 / D4)
 """
 from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
 
-class TestCheckPeriodContinuity:
-    def test_returns_none_when_no_data(self, db):
-        from ledger_agent.core.accounting.continuity import check_period_continuity
-        result = check_period_continuity("nonexistent-entity", "2025-01", "2025-02")
-        assert result is None
-
-    def test_zero_delta_when_balances_equal(self, db):
-        from ledger_agent.core.accounting.continuity import check_period_continuity
-        from ledger_agent.core.database import AccountRepo, EntityRepo, SnapshotRepo, init_db
-        from ledger_agent.core.models import Account, AccountSnapshot, AccountType, Entity
-        init_db()
-        entity = Entity(name="CONT TEST LLC", entity_type="LLC", state="MO")
-        EntityRepo.upsert(entity)
-        acct = Account(
-            entity_id=entity.id, name="Checking", institution="Test Bank",
-            account_type=AccountType.CHECKING, account_number_masked="****9999",  # redaction: allow
-        )
-        AccountRepo.upsert(acct)
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2025-01", ending_balance=Decimal("1000.00"),
-        ))
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2025-02", ending_balance=Decimal("1000.00"),
-        ))
-        delta = check_period_continuity(entity.id, "2025-01", "2025-02")
-        assert delta == Decimal("0")
-
-    def test_nonzero_delta_detected(self, db):
-        from ledger_agent.core.accounting.continuity import check_period_continuity
-        from ledger_agent.core.database import AccountRepo, EntityRepo, SnapshotRepo, init_db
-        from ledger_agent.core.models import Account, AccountSnapshot, AccountType, Entity
-        init_db()
-        entity = Entity(name="GAP TEST LLC", entity_type="LLC", state="MO")
-        EntityRepo.upsert(entity)
-        acct = Account(
-            entity_id=entity.id, name="Checking", institution="Test Bank",
-            account_type=AccountType.CHECKING, account_number_masked="****8888",  # redaction: allow
-        )
-        AccountRepo.upsert(acct)
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2025-03", ending_balance=Decimal("5000.00"),
-        ))
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2025-04", ending_balance=Decimal("5500.00"),
-        ))
-        delta = check_period_continuity(entity.id, "2025-03", "2025-04")
-        assert delta == Decimal("500.00")
+FY = 2025
 
 
-class TestPriorPeriodAdjustmentEnum:
-    def test_prior_period_adjustment_in_transaction_type(self):
-        from ledger_agent.core.models import TransactionType
-        assert TransactionType.PRIOR_PERIOD_ADJUSTMENT.value == "prior_period_adjustment"
+@pytest.fixture
+def acct(db):
+    from ledger_agent.core.database import AccountRepo, EntityRepo, init_db
+    from ledger_agent.core.models import Account, AccountType, Entity
 
-    def test_prior_period_adjustment_is_valid_transaction_type(self):
-        from ledger_agent.core.models import TransactionType
-        all_values = [t.value for t in TransactionType]
-        assert "prior_period_adjustment" in all_values
-
-
-class TestListDiscontinuities:
-    def test_empty_periods_returns_empty(self, db):
-        from ledger_agent.core.accounting.continuity import list_discontinuities
-        result = list_discontinuities("any-entity", [])
-        assert result == []
-
-    def test_single_period_returns_empty(self, db):
-        from ledger_agent.core.accounting.continuity import list_discontinuities
-        result = list_discontinuities("any-entity", ["2025-01"])
-        assert result == []
+    init_db()
+    entity = Entity(name="CONT TEST LLC", entity_type="LLC", state="MO")
+    EntityRepo.upsert(entity)
+    a = Account(
+        entity_id=entity.id, name="Checking", institution="Test Bank",
+        account_type=AccountType.CHECKING, account_number_masked="****9999",  # redaction: allow
+    )
+    AccountRepo.upsert(a)
+    return entity, a
 
 
-class TestMaterialisePriorPeriodAdjustments:
-    """Tests for ARCH-31 carry-forward write-back."""
+def _snap(account_id, period, end, beg=None):
+    from ledger_agent.core.database import SnapshotRepo
+    from ledger_agent.core.models import AccountSnapshot
 
-    def _setup_entity_with_gap(self, db):
-        from ledger_agent.core.database import AccountRepo, EntityRepo, SnapshotRepo, init_db
-        from ledger_agent.core.models import Account, AccountSnapshot, AccountType, Entity
-        init_db()
-        entity = Entity(name="WRITEBACK TEST LLC", entity_type="LLC", state="MO")
-        EntityRepo.upsert(entity)
-        acct = Account(
-            entity_id=entity.id, name="Checking", institution="Test Bank",
-            account_type=AccountType.CHECKING, account_number_masked="****7777",  # redaction: allow
-        )
-        AccountRepo.upsert(acct)
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2024-12", ending_balance=Decimal("4000.00"),
-        ))
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2025-01", ending_balance=Decimal("4600.00"),
-        ))
-        return entity
+    SnapshotRepo.upsert(AccountSnapshot(
+        account_id=account_id, statement_period=period, ending_balance=Decimal(str(end)),
+        beginning_balance=None if beg is None else Decimal(str(beg)),
+    ))
 
-    def test_dry_run_returns_delta_without_writing(self, db):
-        from ledger_agent.core.accounting.continuity import materialise_prior_period_adjustments
-        from ledger_agent.core.database import TransactionRepo
-        entity = self._setup_entity_with_gap(db)
-        delta = materialise_prior_period_adjustments(
-            entity.id, "2024-12", "2025-01", dry_run=True
-        )
-        assert delta == Decimal("600.00")
-        # Nothing written to DB
-        txns = TransactionRepo.list_for_period("2025-01")
-        ppa_txns = [t for t in txns if t.coa_code == "9999"]
-        assert len(ppa_txns) == 0
 
-    def test_writes_adjustment_transaction(self, db):
-        from ledger_agent.core.accounting.continuity import materialise_prior_period_adjustments
-        from ledger_agent.core.database import TransactionRepo
-        from ledger_agent.core.models import TransactionType
-        entity = self._setup_entity_with_gap(db)
-        delta = materialise_prior_period_adjustments(
-            entity.id, "2024-12", "2025-01", dry_run=False
-        )
-        assert delta == Decimal("600.00")
-        txns = TransactionRepo.list_for_period("2025-01")
-        ppa_txns = [t for t in txns if t.transaction_type == TransactionType.PRIOR_PERIOD_ADJUSTMENT]
-        assert len(ppa_txns) == 1
-        assert ppa_txns[0].amount == Decimal("600.00")
-        assert ppa_txns[0].coa_code == "9999"
-        assert ppa_txns[0].statement_period == "2025-01"
+def _txn_count():
+    from ledger_agent.core.database import get_conn
 
-    def test_returns_none_when_no_data(self, db):
-        from ledger_agent.core.accounting.continuity import materialise_prior_period_adjustments
-        result = materialise_prior_period_adjustments("no-such-entity", "2024-12", "2025-01")
-        assert result is None
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
 
-    def test_returns_zero_when_balanced(self, db):
-        from ledger_agent.core.accounting.continuity import materialise_prior_period_adjustments
-        from ledger_agent.core.database import AccountRepo, EntityRepo, SnapshotRepo, init_db
-        from ledger_agent.core.models import Account, AccountSnapshot, AccountType, Entity
-        init_db()
-        entity = Entity(name="BALANCED LLC", entity_type="LLC", state="MO")
-        EntityRepo.upsert(entity)
-        acct = Account(
-            entity_id=entity.id, name="Checking", institution="Test Bank",
-            account_type=AccountType.CHECKING, account_number_masked="****6666",  # redaction: allow
-        )
-        AccountRepo.upsert(acct)
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2024-11", ending_balance=Decimal("2000.00"),
-        ))
-        SnapshotRepo.upsert(AccountSnapshot(
-            account_id=acct.id, statement_period="2024-12", ending_balance=Decimal("2000.00"),
-        ))
-        delta = materialise_prior_period_adjustments(entity.id, "2024-11", "2024-12")
-        assert delta == Decimal("0")
+
+def test_normal_activity_is_not_a_discontinuity(acct):
+    from ledger_agent.core.accounting.continuity import list_discontinuities
+
+    entity, a = acct
+    _snap(a.id, f"{FY}-01", "1000.00", beg="900.00")
+    _snap(a.id, f"{FY}-02", "5500.00", beg="1000.00")  # big movement, openings tie
+    assert list_discontinuities(entity.id, FY) == []
+
+
+def test_opening_not_equal_prior_closing_is_a_break(acct):
+    from ledger_agent.core.accounting.continuity import list_discontinuities
+
+    entity, a = acct
+    _snap(a.id, f"{FY}-01", "1000.00", beg="900.00")
+    _snap(a.id, f"{FY}-02", "1200.00", beg="1050.00")
+    assert list_discontinuities(entity.id, FY) == [{
+        "account_id": a.id, "account_type": "checking", "period": f"{FY}-02",
+        "opening_minus_prior_closing": "50.00",
+    }]
+
+
+def test_prior_year_december_seeds_january(acct):
+    from ledger_agent.core.accounting.continuity import find_continuity
+    from ledger_agent.core.database import get_conn
+
+    entity, a = acct
+    _snap(a.id, f"{FY - 1}-12", "100.00")
+    _snap(a.id, f"{FY}-01", "120.00", beg="90.00")
+    with get_conn() as conn:
+        res = find_continuity(conn, entity.id, FY)
+    assert res.checked == 1
+    assert res.breaks[0]["period"] == f"{FY}-01"
+    assert res.breaks[0]["opening_minus_prior_closing"] == "-10.00"
+
+
+def test_missing_month_is_a_gap_not_a_break(acct):
+    from ledger_agent.core.accounting.continuity import find_continuity
+    from ledger_agent.core.database import get_conn
+
+    entity, a = acct
+    _snap(a.id, f"{FY}-01", "100.00", beg="50.00")
+    _snap(a.id, f"{FY}-03", "300.00", beg="999.00")
+    with get_conn() as conn:
+        res = find_continuity(conn, entity.id, FY)
+    assert res.breaks == [] and len(res.gaps) == 1
+
+
+def test_no_data_returns_empty(db):
+    from ledger_agent.core.accounting.continuity import list_discontinuities
+    from ledger_agent.core.database import init_db
+
+    init_db()
+    assert list_discontinuities("nonexistent-entity", FY) == []
+
+
+def test_break_creates_no_transaction_row(acct):
+    from ledger_agent.core.accounting.continuity import list_discontinuities
+
+    entity, a = acct
+    _snap(a.id, f"{FY}-01", "1000.00", beg="900.00")
+    _snap(a.id, f"{FY}-02", "1200.00", beg="1050.00")
+    before = _txn_count()
+    assert list_discontinuities(entity.id, FY)
+    assert _txn_count() == before
+
+
+def test_materialise_function_is_gone():
+    from ledger_agent.core.accounting import continuity
+
+    assert not hasattr(continuity, "materialise_prior_period_adjustments")

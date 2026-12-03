@@ -3,8 +3,9 @@ from __future__ import annotations
 import calendar
 import logging
 import os
+import sys
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -52,6 +53,19 @@ class ImportReport:
         return self.failed == 0
 
 
+INCOMPLETE_YEAR_MESSAGE = (
+    "Fiscal year is not complete: statements missing for some months; "
+    "pass allow_partial=True for provisional figures"
+)
+
+
+class IncompleteYearError(ValueError):
+    """Year-end output refused: some month x account has no statement (Q-05).
+
+    The message is fixed text: no account ids, no values.
+    """
+
+
 @dataclass
 class Form1065:
     fiscal_year: int = 0
@@ -69,6 +83,12 @@ class Form1065:
     gross_profit: Decimal = Decimal("0")
     investment_interest_expense: Decimal = Decimal("0")  # Schedule K line 13b
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
+    # Q-05: True when produced with allow_partial=True for a year that is not fully covered.
+    provisional: bool = False
+    # C-06: lines 9-20 of page 1; sum(deduction_lines.values()) == total_deductions exactly.
+    deduction_lines: dict[str, Decimal] = field(default_factory=dict)
+    # Line 20 detail by COA code (codes with no dedicated 1065 line).
+    other_deductions_detail: dict[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass
@@ -84,6 +104,14 @@ class ScheduleK1:
     dividend_income: Decimal = Decimal("0")
     interest_income: Decimal = Decimal("0")
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
+    # R-05: net owner draws / distributions (coa 3040) for the year.  Transactions carry no
+    # partner attribution, so the entity total is allocated by capital_pct (remainder cent to
+    # the last partner) and labelled as such.  OWNER NOTE: actual per-partner cash paid is not
+    # recorded; replace with attributed amounts if the data ever carries them.
+    distributions: Decimal = Decimal("0")
+    distributions_entity_total: Decimal = Decimal("0")
+    distributions_basis: str = "allocated_by_capital_pct"
+    provisional: bool = False  # Q-05: see Form1065.provisional
 
     @property
     def ownership_pct(self) -> Decimal:
@@ -103,6 +131,14 @@ class PTEEstimate:
     remaining_balance: Decimal = Decimal("0")
     notes: str = ""
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
+    # Period basis (see accounting/period_coverage.py):
+    #   full_year | quarter_to_date | partial_quarter | insufficient_data
+    basis: str = "full_year"
+    through_period: str | None = None      # last statement month included, e.g. "2026-06"
+    months_covered: int = 12
+    ytd_net_income: Decimal = Decimal("0")  # actual (not annualized) income through_period
+    required_to_date: Decimal = Decimal("0")  # cumulative installments due through last full Q
+    missing_statements: dict = field(default_factory=dict)  # account_id → [missing months]
 
 
 @dataclass
@@ -189,6 +225,12 @@ def import_statements(
     *,
     allow_partial: bool = False,
 ) -> ImportReport:
+    """Import statement PDFs.
+
+    ``allow_partial`` is reserved and currently a no-op: imports never refuse.  The
+    completeness gate (Q-05) lives on the year-end outputs (``generate_form_1065`` /
+    ``generate_k1``), not on import.
+    """
     import ledger_agent.core.parsers  # noqa: F401 — trigger auto-discovery
     from ledger_agent.core.database import (
         AccountRepo,
@@ -220,6 +262,9 @@ def import_statements(
         EntityRepo.upsert(entity)
 
     pdf_files = sorted(folder.rglob("*.pdf"))
+    # C-03: entities whose accounts received rows in this run (transfer-candidate pass).
+    touched_entities: set[str] = set()
+    touched_years: dict[str, set[int]] = {}
     for pdf_path in pdf_files:
         try:
             raw_text = BaseStatementParser.extract_text(pdf_path)
@@ -264,6 +309,11 @@ def import_statements(
                 for t in stmt.transactions:
                     t.account_id = acct.id
                 TransactionRepo.bulk_insert(stmt.transactions)
+                if acct.entity_id:
+                    touched_entities.add(acct.entity_id)
+                    _yr = str(stmt.statement_period or "")[:4]
+                    if _yr.isdigit():
+                        touched_years.setdefault(acct.entity_id, set()).add(int(_yr))
 
                 # V9 fix: classify unclassified transactions and persist the
                 # coa_code back to the DB immediately.  classify_batch() calls
@@ -345,7 +395,226 @@ def import_statements(
             report.failed += 1
             report.failed_files.append(pdf_path.name)
 
+    # C-03 / Q-03 / R-10: every post-import step lives in post_import().
+    post_import(sorted(touched_entities), touched_years)
+
     return report
+
+
+def post_import(
+    entity_ids,
+    fiscal_years: dict[str, set[int]] | None = None,
+) -> dict[str, dict[str, int]]:
+    """R-10: the single post-import hook, shared by every import path.
+
+    Per entity, in order: confirm transfer candidates (C-03) -> link PTET payments
+    (Q-03) -> persist reconciliation (``is_reconciled``) for each affected fiscal
+    year, scoped to that entity.  Each step is isolated: a failure logs a WARNING with
+    the exception type name only and the next step still runs.  ``fiscal_years`` maps
+    entity id to years; when an entity has none, its years are read from its
+    transactions.  Import path only.  Returns per-entity counts for the caller to show.
+    """
+    out: dict[str, dict[str, int]] = {}
+    years_map = fiscal_years or {}
+    for entity_id in sorted(set(entity_ids)):
+        res = {"confirmed": 0, "linked": 0, "reconciled": 0, "unmatched": 0}
+        out[entity_id] = res
+        try:
+            res["confirmed"] = confirm_transfer_candidates(entity_id)
+            if res["confirmed"]:
+                log.info("Confirmed %d internal transfer leg(s) by opposite-leg match",
+                         res["confirmed"])
+        except Exception as xfer_exc:
+            log.warning("Transfer-candidate confirmation skipped: %s",
+                        type(xfer_exc).__name__)
+        try:
+            res["linked"] = link_statement_pte_payments(entity_id)
+        except Exception as pte_exc:
+            log.warning("PTET payment linking skipped: %s", type(pte_exc).__name__)
+        try:
+            years = set(years_map.get(entity_id) or ())
+            if not years:
+                years = _entity_fiscal_years(entity_id)
+            for year in sorted(years):
+                rep = reconcile_year(year, persist=True, entity_id=entity_id)
+                res["reconciled"] += rep.matched
+                res["unmatched"] += rep.unmatched
+        except Exception as rec_exc:
+            log.warning("Reconciliation persist skipped: %s", type(rec_exc).__name__)
+    return out
+
+
+def _entity_fiscal_years(entity_id: str) -> set[int]:
+    from ledger_agent.core.database import get_conn, init_db
+    init_db()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT substr(t.statement_period, 1, 4) FROM transactions t "
+            "JOIN accounts a ON a.id = t.account_id WHERE a.entity_id = ?",
+            (entity_id,),
+        ).fetchall()
+    return {int(r[0]) for r in rows if r[0] and str(r[0]).isdigit()}
+
+
+def _pte_quarter_for(paid: date) -> tuple[int, str]:
+    """Map a payment date to (fiscal_year, quarter) using the pte_estimate due dates."""
+    from ledger_agent.core.accounting.tax_estimator import get_quarterly_due_date
+
+    if paid <= get_quarterly_due_date("Q4", paid.year - 1):
+        return paid.year - 1, "Q4"
+    for q in ("Q1", "Q2", "Q3"):
+        if paid <= get_quarterly_due_date(q, paid.year):
+            return paid.year, q
+    return paid.year, "Q4"
+
+
+def link_statement_pte_payments(entity_id: str) -> int:
+    """Q-03: create one ``pte_payments`` row per entity-level PTET statement row.
+
+    Only rows coded 5045 and tagged ``ptet_payment`` count (partner estimates are
+    draws; ambiguous 9999 rows never qualify).  Idempotent: ``source`` is
+    ``statement:<txn_id>``.  A manual entry for the same entity + fiscal year +
+    quarter wins; the statement row is skipped with a value-free warning.
+    Returns the number of rows created.  Import path only.
+    """
+    import uuid as _uuid
+
+    from ledger_agent.core.accounting.withholding import PTET_CODE, PTET_TAG
+    from ledger_agent.core.database import AccountRepo, get_conn, init_db
+
+    init_db()
+    account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+    if not account_ids:
+        return 0
+    ph = ",".join("?" for _ in account_ids)
+    created = 0
+    skipped_manual: dict[str, int] = {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, date, amount FROM transactions WHERE account_id IN ({ph})"
+            " AND coa_code=? AND tags LIKE ? ORDER BY date, id",
+            [*account_ids, PTET_CODE, f'%"{PTET_TAG}"%'],
+        ).fetchall()
+        for r in rows:
+            amt = Decimal(str(r["amount"]))
+            if amt >= 0:
+                continue  # refunds / inflows are not payments
+            src = f"statement:{r['id']}"
+            if conn.execute(
+                "SELECT 1 FROM pte_payments WHERE source=?", (src,)
+            ).fetchone():
+                continue
+            paid = date.fromisoformat(str(r["date"])[:10])
+            fy, q = _pte_quarter_for(paid)
+            manual = conn.execute(
+                "SELECT 1 FROM pte_payments WHERE entity_id=? AND fiscal_year=? AND quarter=?"
+                " AND source NOT LIKE 'statement:%'",
+                (entity_id, fy, q),
+            ).fetchone()
+            if manual:
+                key = f"FY{fy} {q}"
+                skipped_manual[key] = skipped_manual.get(key, 0) + 1
+                continue
+            conn.execute(
+                "INSERT INTO pte_payments"
+                "(id,entity_id,fiscal_year,quarter,paid_on,amount,source,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    str(_uuid.uuid4()), entity_id, fy, q, str(r["date"])[:10],
+                    str((-amt).quantize(Decimal("0.01"))), src,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            created += 1
+    for key, n in skipped_manual.items():
+        log.warning(
+            "PTET statement payment skipped (%s): manual entry exists; %d row(s)", key, n
+        )
+    return created
+
+
+def confirm_transfer_candidates(entity_id: str) -> int:
+    """C-12: public import-time entry point for the C-03 transfer-candidate pass.
+
+    For import paths that insert and classify on their own (the CLI ``cmd_import`` and
+    quick scan).  Call it once per affected entity after classification and before
+    any post-import reconcile.  Entity-scoped and idempotent; returns the number of
+    rows promoted to 9000.  Never call it from read / report paths.
+    """
+    return _confirm_transfer_candidates(entity_id)
+
+
+def _confirm_transfer_candidates(entity_id: str) -> int:
+    """C-03: promote ``transfer_candidate`` rows that have an opposite leg.
+
+    Parsers emit generic ZELLE / WIRE / TRANSFER rows without an own-account cue as
+    candidates (``is_transfer=False``), and the classifier codes them like any other
+    row.  Here, entity-scoped (ARCH-30), the reconciler looks for the opposite leg:
+
+    1. Existing internal transfers (``is_transfer=1``) are paired among themselves
+       first, so a candidate never takes a leg that already has its partner.
+    2. Candidates are then paired with each other and with the still-unpaired
+       transfers: same absolute amount, different account of this entity, within
+       ``MATCH_WINDOW_DAYS``.
+
+    Each matched candidate becomes 9000 / ``is_transfer=True`` (and loses any
+    ``owner_draw_candidate`` tag: it stayed inside the entity).  Unmatched candidates
+    keep the classifier's result.  Rows coded 3040 (owner draw / distribution) are
+    never promoted.  Idempotent: a promoted row is an internal transfer on the next
+    run and is paired in step 1.  Returns the number of rows promoted.
+    """
+    from dataclasses import replace
+
+    from ledger_agent.core.database import AccountRepo, TransactionRepo
+    from ledger_agent.core.intelligence.classifier import (
+        CLASSIFIER_VERSION,
+        TRANSFER_CANDIDATE_TAG,
+    )
+    from ledger_agent.core.intelligence.owner_draws import OWNER_DRAW_CANDIDATE_TAG
+    from ledger_agent.core.intelligence.reconciler import reconcile
+    from ledger_agent.core.models import TransactionType
+
+    account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+    rows = TransactionRepo.list_transfer_legs(account_ids, TRANSFER_CANDIDATE_TAG)
+    if not rows:
+        return 0
+
+    def _as_leg(t):
+        # The reconciler pairs by type; type each leg by its sign (some stored
+        # 9000 rows are typed debit/credit).  Copies only: rows are not mutated.
+        kind = TransactionType.TRANSFER_OUT if t.amount < 0 else TransactionType.TRANSFER_IN
+        return replace(t, transaction_type=kind)
+
+    transfers = [_as_leg(t) for t in rows if t.is_transfer]
+    candidates = [
+        _as_leg(t) for t in rows
+        if not t.is_transfer and t.coa_code != "3040"
+        and TRANSFER_CANDIDATE_TAG in (t.tags or [])
+    ]
+    if not candidates:
+        return 0
+
+    paired, _ = reconcile(transfers)
+    taken = {t.id for m in paired for t in (m.outgoing, m.incoming)}
+    pool = candidates + [t for t in transfers if t.id not in taken]
+    matches, _ = reconcile(pool)
+
+    candidate_ids = {t.id for t in candidates}
+    promoted = 0
+    for m in matches:
+        for leg in (m.outgoing, m.incoming):
+            if leg.id not in candidate_ids:
+                continue
+            TransactionRepo.update_coa_with_meta(
+                leg.id, "9000", "Inter-Account Transfer",
+                CLASSIFIER_VERSION, 1.0, is_transfer=True,
+            )
+            if OWNER_DRAW_CANDIDATE_TAG in (leg.tags or []):
+                TransactionRepo.set_tags(
+                    leg.id, [tag for tag in leg.tags if tag != OWNER_DRAW_CANDIDATE_TAG]
+                )
+            promoted += 1
+    return promoted
 
 
 def generate_balance_sheet(fiscal_year: int, period: str | None = None):
@@ -359,7 +628,14 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
         raise ValueError(f"No statement data found for fiscal year {fiscal_year}.")
 
     last_period = period or _best_snapshot_period(fiscal_year) or periods[-1]
-    bs = BalanceSheetBuilder(entity.id, last_period, pl_periods=periods).build()
+    if period is not None:
+        if not period.startswith(f"{fiscal_year}-"):
+            raise ValueError(f"period {period!r} is outside fiscal year {fiscal_year}.")
+        # A month-end / quarter-end balance sheet only includes P&L earned up to that month.
+        pl_periods = [p for p in periods if p <= period]
+    else:
+        pl_periods = periods
+    bs = BalanceSheetBuilder(entity.id, last_period, pl_periods=pl_periods).build()
     skipped = bs.coverage.get("skipped_snapshots", [])
 
     # An "AggregationGap" is only a real gap if the account HAS other data in
@@ -422,85 +698,99 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
     return bs
 
 
+# Long-term capital gain (4011) / loss (5075). These are Schedule K items only and must
+# never also flow into ordinary income or deductions (they used to, via the "4"/"5" prefix
+# fall-through in generate_form_1065 — double count).
+LTCG_CODES = frozenset({"4011", "5075"})
+
+
 def _compute_net_ltcg(txns) -> Decimal:
     """Compute net long-term capital gain from classified transactions."""
-    ltcg_gain = {"4011"}
-    ltcg_loss = {"5075"}
     total = Decimal("0")
     for t in txns:
         if t.is_transfer or not t.coa_code:
             continue
-        if t.coa_code in ltcg_gain or t.coa_code in ltcg_loss:
+        if t.coa_code in LTCG_CODES:
             total += Decimal(str(t.amount))
     return total
 
 
-def generate_form_1065(fiscal_year: int) -> Form1065:
+def generate_form_1065(
+    fiscal_year: int,
+    through_period: str | None = None,
+    *,
+    allow_partial: bool = False,
+) -> Form1065:
+    """Form 1065 figures for the fiscal year.
+
+    ``through_period`` ("YYYY-MM") restricts income/deductions to statements up to and
+    including that month — used for quarter-to-date tax estimates.  ``None`` = full year.
+
+    Q-05 completeness gate: a full-year call (``through_period=None``) raises
+    ``IncompleteYearError`` when the year is not fully covered, unless
+    ``allow_partial=True`` (figures are then computed from whatever is imported and the
+    result has ``provisional=True``).
+    """
     from ledger_agent.core.database import init_db
 
     init_db()
     entity, periods = _entity_and_periods(fiscal_year)
     if not periods:
         raise ValueError(f"No statement data found for fiscal year {fiscal_year}.")
+    provisional = False
+    if through_period is None:
+        from ledger_agent.core.accounting.period_coverage import compute_period_coverage
+
+        if not compute_period_coverage(entity.id, fiscal_year).is_full_year:
+            if not allow_partial:
+                raise IncompleteYearError(INCOMPLETE_YEAR_MESSAGE)
+            provisional = True
     txns = _transactions_for_year(fiscal_year)
+    if through_period is not None:
+        if not through_period.startswith(f"{fiscal_year}-"):
+            raise ValueError(f"through_period {through_period!r} outside fiscal year {fiscal_year}.")
+        txns = [t for t in txns if (t.statement_period or "") <= through_period]
 
-    income = Decimal("0")
-    deductions = Decimal("0")
-    cogs = Decimal("0")
-    inv_interest = Decimal("0")
-    net_stcg = Decimal("0")
-    dividends = Decimal("0")
-    interest = Decimal("0")
+    # R-06: one shared P&L (accounting/pnl.py) also feeds the balance sheet.
+    from ledger_agent.core.accounting.pnl import compute_pnl
 
-    stcg_gain = {"4010"}
-    stcg_loss = {"5070"}
-    div_codes = {"4021"}
-    int_codes = {"4031", "4040"}
-    cogs_codes = {"5061"}  # Office/Shipping treated as COGS (Form 1065 line 2)
-    sched_k_interest = {"5030"}  # Margin interest → Schedule K line 13b (not a deduction)
-    equity_draw_codes = {"5050"}  # Federal tax payments → partner draws (3040), not deductions
-
-    for t in txns:
-        if t.is_transfer or not t.coa_code:
-            continue
-        amt = Decimal(str(t.amount))
-        code = t.coa_code
-        if code in stcg_gain:
-            net_stcg += amt
-        elif code in stcg_loss:
-            net_stcg += amt
-        elif code in div_codes:
-            dividends += amt
-        elif code in int_codes:
-            interest += amt
-        elif code.startswith("4"):
-            income += amt
-        elif code in cogs_codes:
-            cogs -= amt  # amt is negative for expenses; refunds (positive) reduce COGS
-        elif code in sched_k_interest:
-            inv_interest -= amt
-        elif code in equity_draw_codes:
-            pass  # treated as equity draw, excluded from Form 1065 deductions
-        elif code.startswith("5"):
-            deductions -= amt  # expenses are negative; refunds (positive) reduce deductions
+    pnl = compute_pnl(txns)
+    income = pnl.revenue
+    deductions = pnl.deductions
+    cogs = pnl.cogs
+    inv_interest = pnl.inv_interest
+    net_stcg = pnl.stcg
+    dividends = pnl.dividends
+    interest = pnl.interest_income
 
     # W16: apply wash-sale disallowances. Preference order:
     #   1. private/wash_sale_adjustments.csv  (authoritative — from 1099-B)
     #   2. computed from own ledger (SELL@loss + position deltas ±30d)
     #   3. zero (WARNING logged by the module)
-    from ledger_agent.core.accounting.wash_sale import total_disallowed
-    ws_adjustment = total_disallowed(
+    # C-10: each disallowed loss goes back to the line its loss was booked on —
+    # long-term (5075) → net LTCG, short-term / term_unknown → net STCG.
+    from ledger_agent.core.accounting.wash_sale import disallowed_by_term
+    ws_short, ws_long = disallowed_by_term(
         entity_id=entity.id,
         fiscal_year=fiscal_year,
     )
-    if ws_adjustment:
-        net_stcg += ws_adjustment
-        log.info("W16 wash-sale disallowance applied: +%s to net_stcg", ws_adjustment)
+    if through_period is not None and not through_period.endswith("-12"):
+        # Annual 1099-B wash-sale figures cannot be apportioned to a partial year.
+        ws_short = ws_long = Decimal("0")
 
     gross_pft = income - cogs
     ordinary = gross_pft - deductions
-    net_ltcg = _compute_net_ltcg(txns)
+    net_ltcg = pnl.ltcg
+    if ws_short:
+        net_stcg += ws_short
+        log.info("W16 wash-sale disallowance applied to net_stcg")
+    if ws_long:
+        net_ltcg += ws_long
+        log.info("W16 wash-sale disallowance applied to net_ltcg")
 
+    from ledger_agent.core.accounting.pnl import deduction_lines
+
+    ded_lines, ded_other = deduction_lines(pnl.by_code)
     f = Form1065(
         fiscal_year=fiscal_year,
         entity_name=entity.name,
@@ -516,25 +806,95 @@ def generate_form_1065(fiscal_year: int) -> Form1065:
         cost_of_goods_sold=cogs,
         gross_profit=gross_pft,
         investment_interest_expense=inv_interest,
+        provisional=provisional,
+        deduction_lines=ded_lines,
+        other_deductions_detail=ded_other,
     )
-    log.info(
+    log.info("Form1065 %d computed", fiscal_year)
+    log.debug(
         "Form1065 %d: income=%s cogs=%s gross_pft=%s deductions=%s ordinary=%s stcg=%s ltcg=%s",
         fiscal_year, income, cogs, gross_pft, deductions, ordinary, net_stcg, net_ltcg,
     )
     return f
 
 
-def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
-    f = generate_form_1065(fiscal_year)
+def _allocate_exact(
+    total: Decimal, pcts: dict[str, Decimal], *, exact: bool
+) -> dict[str, Decimal]:
+    """Split ``total`` by ``pcts`` in whole cents.
 
+    Deterministic order: partner keys sorted ascending; every partner but the last is
+    rounded to the cent, and the LAST partner takes the remainder so the parts sum to
+    ``total`` (rounded to the cent) exactly.  When ``exact`` is False (percentages do not
+    do not total one, a configuration error the self-audit reports) plain per-partner rounding
+    is used so the mismatch stays visible instead of being absorbed.
+    """
+    cent = Decimal("0.01")
+    keys = sorted(pcts)
+    out = {k: (total * pcts[k]).quantize(cent) for k in keys}
+    if exact and keys:
+        out[keys[-1]] = total.quantize(cent) - sum((out[k] for k in keys[:-1]), Decimal("0"))
+    return out
+
+
+def _allocate_distributions(
+    fiscal_year: int, total: Decimal, cap_map: dict[str, Decimal], cap_exact: bool
+) -> tuple[dict[str, Decimal], str]:
+    """C-17: split the year's 3040 total across partners, preferring attribution.
+
+    Rows tagged ``partner:<id>`` (known partner) go to that partner exactly; the
+    untagged remainder is allocated by ``capital_pct`` (R-05 penny rule).  Parts sum to
+    ``total``.  Basis: ``attributed`` / ``partially_attributed`` / ``allocated_by_capital_pct``.
+    """
+    from ledger_agent.core.intelligence.owner_draws import partner_tag
+
+    cent = Decimal("0.01")
+    tagged = {k: Decimal("0") for k in cap_map}
+    n_tagged = n_rows = 0
+    for t in _transactions_for_year(fiscal_year):
+        if t.is_transfer or t.coa_code != "3040":
+            continue
+        n_rows += 1
+        pid = partner_tag(t)
+        if pid in tagged:
+            tagged[pid] -= Decimal(str(t.amount))
+            n_tagged += 1
+    if n_tagged == 0:
+        return _allocate_exact(total, cap_map, exact=cap_exact), "allocated_by_capital_pct"
+    tagged = {k: v.quantize(cent) for k, v in tagged.items()}
+    rest = total.quantize(cent) - sum(tagged.values(), Decimal("0"))
+    if n_tagged == n_rows and rest == 0:
+        return tagged, "attributed"
+    alloc = _allocate_exact(rest, cap_map, exact=cap_exact)
+    out = {k: tagged[k] + alloc[k] for k in cap_map}
+    return out, ("attributed" if n_tagged == n_rows else "partially_attributed")
+
+
+def generate_k1(
+    fiscal_year: int, partner_id: str, *, allow_partial: bool = False
+) -> ScheduleK1:
+    """Schedule K-1 for one partner.  Refuses an incomplete year like ``generate_form_1065``
+    (``IncompleteYearError``) unless ``allow_partial=True`` (result ``provisional=True``)."""
     # Re-read PARTNERS each call so env-var overrides are picked up at runtime
     partners = _build_partners()
     key = partner_id.lower().strip()
+    if key not in partners:
+        # Fixed message: never echo the caller's value.
+        raise ValueError("Unknown partner_id")
+    name, capital_pct, pl_pct = partners[key]
+    f = generate_form_1065(fiscal_year, allow_partial=allow_partial)
 
-    if key in partners:
-        name, capital_pct, pl_pct = partners[key]
-    else:
-        name, capital_pct, pl_pct = partner_id, Decimal("1.00"), Decimal("1.00")
+    tol = Decimal("0.0001")
+    pl_map = {k: v[2] for k, v in partners.items()}
+    cap_map = {k: v[1] for k, v in partners.items()}
+    pl_exact = abs(sum(pl_map.values(), Decimal("0")) - 1) <= tol
+    cap_exact = abs(sum(cap_map.values(), Decimal("0")) - 1) <= tol
+
+    def share(total: Decimal) -> Decimal:
+        return _allocate_exact(total, pl_map, exact=pl_exact)[key]
+
+    draws = _owner_distributions_total(fiscal_year)
+    dist_map, dist_basis = _allocate_distributions(fiscal_year, draws, cap_map, cap_exact)
 
     return ScheduleK1(
         fiscal_year=fiscal_year,
@@ -542,12 +902,174 @@ def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
         partner_name=name,
         capital_pct=capital_pct,
         profit_loss_pct=pl_pct,
-        ordinary_income_loss=(f.ordinary_business_income * pl_pct).quantize(Decimal("0.01")),
-        net_stcg=(f.net_short_term_capital_gain * pl_pct).quantize(Decimal("0.01")),
-        net_ltcg=(f.net_long_term_capital_gain * pl_pct).quantize(Decimal("0.01")),
-        dividend_income=(f.dividend_income * pl_pct).quantize(Decimal("0.01")),
-        interest_income=(f.interest_income * pl_pct).quantize(Decimal("0.01")),
+        ordinary_income_loss=share(f.ordinary_business_income),
+        net_stcg=share(f.net_short_term_capital_gain),
+        net_ltcg=share(f.net_long_term_capital_gain),
+        dividend_income=share(f.dividend_income),
+        interest_income=share(f.interest_income),
+        distributions=dist_map[key],
+        distributions_entity_total=draws.quantize(Decimal("0.01")),
+        distributions_basis=dist_basis,
+        provisional=f.provisional,
     )
+
+
+def _equity_rollforward_components(fiscal_year: int, bs=None):
+    """R-04: components of the year's equity roll-forward, or ``(None, reason)``.
+
+    opening = prior-year-end assets - liabilities (balance-sheet builder, prior year's best
+    snapshot period); NI is the balance sheet's own NI (R-06 will unify it with the 1065);
+    contributions = 3010 rows for the year; distributions = R-05's 3040 total (positive);
+    closing = year-end assets - liabilities.  Read-only; no change to how RE is computed.
+    """
+    from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
+
+    entity, periods = _entity_and_periods(fiscal_year)
+    if not periods:
+        return None, "No statement data for this year."
+    prior = _best_snapshot_period(fiscal_year - 1)
+    if not prior:
+        return None, "No prior-year balance data to open from."
+    opening_bs = BalanceSheetBuilder(entity.id, prior).build()
+    if not opening_bs.coverage["consumed_snapshots"]:
+        return None, "No prior-year balance data to open from."
+    if bs is None:
+        last = _best_snapshot_period(fiscal_year) or periods[-1]
+        bs = BalanceSheetBuilder(entity.id, last, pl_periods=periods).build()
+    contributions = sum(
+        (Decimal(str(t.amount)) for t in _transactions_for_year(fiscal_year)
+         if t.coa_code == "3010"),
+        Decimal("0"),
+    )
+    cent = Decimal("0.01")
+    opening = (opening_bs.total_assets - opening_bs.total_liabilities).quantize(cent)
+    closing = (bs.total_assets - bs.total_liabilities).quantize(cent)
+    ni = bs.net_income.quantize(cent)
+    contributions = contributions.quantize(cent)
+    distributions = _owner_distributions_total(fiscal_year).quantize(cent)
+    unrealised, method = _unrealised_market_movement(
+        entity.id, prior, _best_snapshot_period(fiscal_year) or periods[-1], fiscal_year
+    )
+    unrealised = unrealised.quantize(cent)
+    expected = opening + ni + contributions - distributions + unrealised
+    return {
+        "opening_equity": opening, "net_income": ni, "contributions": contributions,
+        "distributions": distributions, "unrealised_market_movement": unrealised,
+        "unrealised_method": method, "expected_closing": expected,
+        "closing_equity": closing, "unexplained": (closing - expected).quantize(cent),
+    }, ""
+
+
+def _unrealised_market_movement(
+    entity_id: str, opening_period: str, closing_period: str, fiscal_year: int
+) -> tuple[Decimal, str]:
+    """R-11: the year's unrealised market movement on brokerage holdings.
+
+    ``cost_basis`` method (every position at both period-ends has a cost basis): change in
+    the positions' unrealised gain (market value - cost basis), i.e. (end MV - start MV)
+    - (buys at cost - cost basis of sells).  Realised gains are already in NI (4010/4011/
+    5070/5075 rows), so a sale moves value out of "unrealised" without double counting.
+    ``approximate`` method (a position lacks cost basis): change in brokerage net asset
+    value (gross - margin loan) minus EVERY row booked in the brokerage accounts for the
+    year (realised P&L, income, transfers in/out), so what is left is value change that no
+    row explains.  ``none``: no brokerage data.  A missing snapshot counts as zero, matching
+    how the balance sheet treats it.  Read-only.
+    """
+    from ledger_agent.core.database import AccountRepo, PositionRepo, SnapshotRepo
+    from ledger_agent.core.models import AccountType
+
+    zero = Decimal("0")
+    accts = [a for a in AccountRepo.list_for_entity(entity_id)
+             if a.account_type in (AccountType.BROKERAGE, AccountType.MARGIN)]
+    if not accts:
+        return zero, "none"
+    ids = {a.id for a in accts}
+    rows_sum: dict[str, Decimal] = {i: zero for i in ids}
+    for t in _transactions_for_year(fiscal_year):
+        if t.account_id in ids:
+            rows_sum[t.account_id] += Decimal(str(t.amount))
+
+    def nav(snap) -> Decimal:
+        if snap is None:
+            return zero
+        gross = snap.gross_asset_value or snap.ending_balance
+        return gross + (snap.margin_balance or zero)  # margin balance is stored negative
+
+    total = zero
+    seen = False
+    all_cost = True
+    for a in accts:
+        s0 = SnapshotRepo.get(a.id, opening_period)
+        s1 = SnapshotRepo.get(a.id, closing_period)
+        if s0 is None and s1 is None:
+            continue
+        seen = True
+        pos0 = PositionRepo.list_for_period(a.id, opening_period) if s0 else []
+        pos1 = PositionRepo.list_for_period(a.id, closing_period) if s1 else []
+        allp = pos0 + pos1
+        if allp and all(p.cost_basis is not None for p in allp):
+            total += (sum((p.market_value - p.cost_basis for p in pos1), zero)
+                      - sum((p.market_value - p.cost_basis for p in pos0), zero))
+        else:
+            all_cost = False
+            total += nav(s1) - nav(s0) - rows_sum[a.id]
+    if not seen:
+        return zero, "none"
+    return total, ("cost_basis" if all_cost else "approximate")
+
+
+def partner_capital_rollforward(fiscal_year: int) -> dict | None:
+    """R-04 Schedule M-2-style partner capital roll-forward (additive helper).
+
+    Beginning capital by ``capital_pct``; + NI by ``profit_loss_pct``; + contributions by
+    ``capital_pct`` (rows carry no partner); - distributions by ``capital_pct`` (R-05);
+    + unrealised market movement by ``profit_loss_pct`` (R-11, follows
+    profit sharing; it is not yet realised income) = ending.  Each column is allocated exactly (remainder cent to the last partner), so
+    the partner columns sum to the entity roll-forward.  ``unexplained`` is the entity-level
+    amount NOT attributed to any partner.  Returns None when there is no prior-year data.
+    """
+    comp, _reason = _equity_rollforward_components(fiscal_year)
+    if comp is None:
+        return None
+    partners = _build_partners()
+    tol = Decimal("0.0001")
+    cap_map = {k: v[1] for k, v in partners.items()}
+    pl_map = {k: v[2] for k, v in partners.items()}
+    cap_exact = abs(sum(cap_map.values(), Decimal("0")) - 1) <= tol
+    pl_exact = abs(sum(pl_map.values(), Decimal("0")) - 1) <= tol
+    begin = _allocate_exact(comp["opening_equity"], cap_map, exact=cap_exact)
+    ni = _allocate_exact(comp["net_income"], pl_map, exact=pl_exact)
+    contrib = _allocate_exact(comp["contributions"], cap_map, exact=cap_exact)
+    dist, dist_basis = _allocate_distributions(
+        fiscal_year, comp["distributions"], cap_map, cap_exact
+    )
+    unreal = _allocate_exact(comp["unrealised_market_movement"], pl_map, exact=pl_exact)
+    rows = {}
+    for k in sorted(partners):
+        rows[k] = {
+            "beginning_capital": begin[k], "net_income_share": ni[k],
+            "contributions": contrib[k], "distributions": dist[k],
+            "unrealised_market_movement": unreal[k],
+            "ending_capital": begin[k] + ni[k] + contrib[k] - dist[k] + unreal[k],
+        }
+    return {
+        "fiscal_year": fiscal_year,
+        "partners": rows,
+        "entity": {k: v for k, v in comp.items()},
+        "basis": {"beginning": "capital_pct", "net_income": "profit_loss_pct",
+                  "contributions": "capital_pct", "distributions": dist_basis,
+                  "unrealised_market_movement": "profit_loss_pct"},
+    }
+
+
+def _owner_distributions_total(fiscal_year: int) -> Decimal:
+    """Net owner draws for the year as a positive number (coa 3040, non-transfer rows)."""
+    total = Decimal("0")
+    for t in _transactions_for_year(fiscal_year):
+        if t.is_transfer or t.coa_code != "3040":
+            continue
+        total -= Decimal(str(t.amount))
+    return total
 
 
 def record_pte_payment(
@@ -601,35 +1123,81 @@ def record_pte_payment(
     return rec
 
 
-def pte_estimate(fiscal_year: int) -> PTEEstimate:
-    from ledger_agent.core.accounting.tax_estimator import TaxEstimator
+def _installment_status(paid: Decimal, required: Decimal) -> str:
+    """paid ≥ required → paid; 0 < paid < required → partial; else unpaid."""
+    if paid <= 0:
+        return "unpaid" if required > 0 else "not_required"
+    return "paid" if paid >= required else "partial"
+
+
+def pte_estimate(fiscal_year: int, basis: str = "auto") -> PTEEstimate:
+    """Entity-level state PTET estimate for the fiscal year (owner decision D1, card Q-04).
+
+    ``total_annual_tax`` = FI_STATE_TAX_RATE × entity taxable income (ordinary business
+    income + net ST/LT capital gain + dividends + interest − investment interest, floored
+    at 0).  Partners' individual estimated taxes are not included.
+
+    ``basis="auto"`` (default) looks at which months have statements for EVERY active
+    account (accounting/period_coverage.py):
+
+    * all 12 months complete → full-year figures;
+    * otherwise → income through the last fully-covered quarter (or, before Q1 is
+      complete, through the last fully-covered month), annualized to project the year.
+      Partially imported months are excluded so they cannot distort the estimate.
+
+    ``basis="full_year"`` forces the old behaviour (every imported month, no annualizing).
+    """
+    from ledger_agent.core.accounting.period_coverage import compute_period_coverage
+    from ledger_agent.core.accounting.tax_estimator import TaxEstimator, entity_taxable_income
     from ledger_agent.core.database import PTEPaymentRepo, init_db
 
+    if basis not in ("auto", "full_year"):
+        raise ValueError("basis must be 'auto' or 'full_year'")
     init_db()
     entity, periods = _entity_and_periods(fiscal_year)
     if not periods:
         raise ValueError(f"No data for fiscal year {fiscal_year}.")
 
-    f = generate_form_1065(fiscal_year)
-    estimator = TaxEstimator(entity.name, fiscal_year)
-    if f.ordinary_business_income > 0:
-        taxable_base = f.ordinary_business_income
-    else:
-        schedule_k_net = (
-            f.ordinary_business_income
-            + f.net_short_term_capital_gain
-            + f.net_long_term_capital_gain
-            + f.dividend_income
-            + f.interest_income
-            - f.investment_interest_expense
+    cov = compute_period_coverage(entity.id, fiscal_year)
+    eff_basis = "full_year" if basis == "full_year" or cov.is_full_year else cov.basis
+    if eff_basis == "insufficient_data":
+        raise ValueError(
+            f"No fully-covered month in {fiscal_year}: every active account needs a statement "
+            "for January before an estimate can be made."
         )
-        taxable_base = max(schedule_k_net, Decimal("0"))
-    raw = estimator.estimate_from_net_income(taxable_base)
+    through = None if eff_basis == "full_year" else cov.through_period
+    months = 12 if through is None else cov.through_month
+    annualize = (Decimal(12) / Decimal(months)) if months < 12 else Decimal("1")
+
+    f = generate_form_1065(fiscal_year, through_period=through, allow_partial=True)
+    estimator = TaxEstimator(entity.name, fiscal_year)
+    # Q-04 / owner decision D1: entity-level state PTET only.  Schedule K portfolio items
+    # always count (they used to be dropped whenever ordinary income was positive).
+    taxable_base = entity_taxable_income(
+        ordinary_business_income=f.ordinary_business_income,
+        net_short_term_capital_gain=f.net_short_term_capital_gain,
+        net_long_term_capital_gain=f.net_long_term_capital_gain,
+        dividend_income=f.dividend_income,
+        interest_income=f.interest_income,
+        investment_interest_expense=f.investment_interest_expense,
+    )
+    raw = estimator.estimate_entity_ptet(taxable_base, annualize_factor=annualize)
 
     recorded_rows = PTEPaymentRepo.list_for_year(entity.id, fiscal_year)
+
+    def _from_statement(row: dict) -> bool:
+        return str(row.get("source") or "").startswith("statement:")
+
+    # Q-03: a manual entry wins.  A quarter with any manual row ignores its
+    # statement-linked rows, whichever was recorded first, so nothing counts twice.
+    manual_quarters = {
+        str(r.get("quarter", "")).upper() for r in recorded_rows if not _from_statement(r)
+    }
     paid_by_quarter: dict[str, Decimal] = {}
     for r in recorded_rows:
         q = str(r.get("quarter", "")).upper()
+        if _from_statement(r) and q in manual_quarters:
+            continue
         paid_by_quarter[q] = paid_by_quarter.get(q, Decimal("0.00")) + Decimal(
             str(r.get("amount", "0"))
         )
@@ -639,6 +1207,15 @@ def pte_estimate(fiscal_year: int) -> PTEEstimate:
     )
 
     notes_list = list(raw.notes) if isinstance(raw.notes, list) else ([raw.notes] if raw.notes else [])
+    quarters_done = 4 if eff_basis == "full_year" else (months // 3)
+    required_to_date = (raw.total_annual_tax / 4 * quarters_done).quantize(Decimal("0.01"))
+    if eff_basis != "full_year":
+        notes_list.insert(
+            0,
+            f"Basis: {eff_basis} through {through} ({months} of 12 months fully covered); "
+            f"annual figures are projected ×{annualize.quantize(Decimal('0.01'))}. "
+            "Import the missing statements for full-year figures.",
+        )
     if paid_ytd > 0:
         notes_list.append(
             f"Recorded external PTE payments YTD: ${paid_ytd:,.2f}; "
@@ -657,15 +1234,21 @@ def pte_estimate(fiscal_year: int) -> PTEEstimate:
                 "due_date": p.due_date,
                 "amount": float(p.amount),
                 "paid_amount": float(paid_by_quarter.get(p.quarter, Decimal("0.00"))),
-                "status": "paid"
-                if paid_by_quarter.get(p.quarter, Decimal("0.00")) > 0
-                else "unpaid",
+                "status": _installment_status(
+                    paid_by_quarter.get(p.quarter, Decimal("0.00")), p.amount
+                ),
             }
             for p in raw.quarterly_payments
         ],
         paid_ytd=paid_ytd,
         remaining_balance=remaining_balance,
         notes=notes_str,
+        basis=eff_basis,
+        through_period=through or f"{fiscal_year}-12",
+        months_covered=months,
+        ytd_net_income=Decimal(taxable_base).quantize(Decimal("0.01")),
+        required_to_date=required_to_date,
+        missing_statements={k: v for k, v in cov.missing.items() if v},
     )
 
 
@@ -800,6 +1383,22 @@ def _resolve_as_of_date(
     return date(fiscal_year, 12, 31)
 
 
+def _overdue_pte_quarters(pte: PTEEstimate, fiscal_year: int, as_of_date: date | None) -> list[str]:
+    """Quarters whose due date is before as_of_date and that are not fully paid."""
+    if pte.total_annual_tax <= 0 or as_of_date is None:
+        return []
+    from ledger_agent.core.accounting.tax_estimator import get_quarterly_due_date
+
+    out = []
+    for q_entry in pte.quarterly_payments:
+        q = q_entry.get("quarter")
+        if q_entry.get("status") in ("unpaid", "partial") and get_quarterly_due_date(
+            q, fiscal_year
+        ) < as_of_date:
+            out.append(q)
+    return out
+
+
 def _compute_next_pte_due(
     pte: PTEEstimate,
     fiscal_year: int,
@@ -815,7 +1414,7 @@ def _compute_next_pte_due(
 
     for q in ("Q1", "Q2", "Q3", "Q4"):
         q_entry = next((p for p in pte.quarterly_payments if p.get("quarter") == q), None)
-        if q_entry and float(q_entry.get("paid_amount", 0.0)) > 0:
+        if q_entry and q_entry.get("status") in ("paid", "not_required"):
             continue
         due_d = get_quarterly_due_date(q, fiscal_year)
         if due_d >= as_of_date:
@@ -843,7 +1442,7 @@ def build_customer_summary(
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
 
     bs = BalanceSheetBuilder(entity.id, best_period, pl_periods=periods).build()
-    f1065 = generate_form_1065(fiscal_year)
+    f1065 = generate_form_1065(fiscal_year, allow_partial=True)
     pte = pte_estimate(fiscal_year)
 
     obi = f1065.ordinary_business_income
@@ -933,6 +1532,12 @@ def build_customer_summary(
         "paid_ytd": str(pte.paid_ytd.quantize(Decimal("0.01"))),
         "remaining_balance": str(pte.remaining_balance.quantize(Decimal("0.01"))),
         "next_due": next_due,
+        # period basis: full_year | quarter_to_date | partial_quarter
+        "basis": pte.basis,
+        "through_period": pte.through_period,
+        "months_covered": pte.months_covered,
+        "required_to_date": str(pte.required_to_date.quantize(Decimal("0.01"))),
+        "overdue_quarters": _overdue_pte_quarters(pte, fiscal_year, as_of_date),
     }
 
     tax_status = "likely_due" if pte.total_annual_tax > 0 else "not_due"
@@ -944,6 +1549,18 @@ def build_customer_summary(
             f"effective rate: {float(pte.effective_rate):.1f}%"
         ),
     }
+
+    # G-01: CPA-style self-audit (run once per summary).
+    audit_report = audit_year(fiscal_year)
+    audit_status = audit_report.get("status", "pass")
+    audit_problem_checks = [
+        c["name"] for c in audit_report.get("checks", [])
+        if c.get("status") == audit_status and audit_status in ("warn", "fail")
+    ]
+
+    # R-03: internal-transfer legs with no counterpart in another account (read-only;
+    # only the count reaches the summary — no descriptions, dates or amounts).
+    unmatched_transfer_legs = reconcile_year(fiscal_year).unmatched
 
     flags: list[str] = []
     _wash_csv_present = _wash_sale_csv_present()
@@ -960,8 +1577,24 @@ def build_customer_summary(
             flags.append("NOT_CLOSE_READY_W17")
         else:
             flags.append("PROVISIONAL_W17_STALE_ACCOUNT")
+    if pte.basis != "full_year":
+        # Tax figures cover only fully-documented months; the year cannot be closed.
+        flags.append(f"PROVISIONAL_PERIOD_{pte.basis.upper()}")
+    if pte_due_signal["overdue_quarters"]:
+        flags.append("PTE_OVERDUE")
+    if audit_status == "fail":
+        flags.append("AUDIT_FAIL")
+    elif audit_status == "warn":
+        flags.append("AUDIT_WARN")
+    if unmatched_transfer_legs:
+        flags.append("UNMATCHED_TRANSFERS")
     flags.append("CLOSE_READY_W26")
-    if not flags or all(f.startswith("CLOSE_READY") for f in flags):
+    # AUDIT_WARN / UNMATCHED_TRANSFERS (both warnings) do not block close-readiness;
+    # AUDIT_FAIL always does.
+    if "AUDIT_FAIL" not in flags and all(
+        f.startswith("CLOSE_READY") or f in ("AUDIT_WARN", "UNMATCHED_TRANSFERS")
+        for f in flags
+    ):
         flags.append("CLOSE_READY")
 
     next_actions: list[str] = []
@@ -989,6 +1622,35 @@ def build_customer_summary(
         next_actions.append(
             f"Balance sheet uses available snapshots; {len(skipped)} stale account(s) had no activity in {best_period}."
         )
+    if pte.basis != "full_year":
+        n_missing = sum(len(v) for v in pte.missing_statements.values())
+        next_actions.append(
+            f"Tax figures are {pte.basis.replace('_', '-')} through {pte.through_period} "
+            f"({pte.months_covered}/12 months complete for every account). "
+            f"Import the {n_missing} missing monthly statement(s) to get full-year figures."
+        )
+    if pte_due_signal["overdue_quarters"]:
+        next_actions.append(
+            "Overdue estimated tax installment(s): "
+            + ", ".join(pte_due_signal["overdue_quarters"])
+            + " — not fully paid by their due date."
+        )
+    if audit_status == "fail":
+        next_actions.append(
+            "Self-audit FAILED: " + ", ".join(audit_problem_checks)
+            + " — run `ledger audit " + str(fiscal_year) + "` and resolve before filing."
+        )
+    elif audit_status == "warn":
+        next_actions.append(
+            "Self-audit warnings: " + ", ".join(audit_problem_checks)
+            + " — run `ledger audit " + str(fiscal_year) + "` to review."
+        )
+    if unmatched_transfer_legs:
+        next_actions.append(
+            f"{unmatched_transfer_legs} internal transfer leg(s) have no matching "
+            "counterpart — check the other account's statement or whether it is a "
+            "third-party payment."
+        )
     if pte_status == "likely_due" and next_due != "N/A":
         next_actions.append(
             f"Estimated quarterly tax payment due: {next_due}"
@@ -1009,19 +1671,52 @@ def build_customer_summary(
     )
 
 
-def reconcile_year(fiscal_year: int) -> ReconcileReport:
-    from ledger_agent.core.database import init_db
-    from ledger_agent.core.intelligence.reconciler import reconcile
+def audit_year(fiscal_year: int) -> dict:
+    """CPA-style self-audit of the fiscal year's figures (G-01).
+
+    Thin wrapper over ``accounting.self_audit.run_self_audit``.  Returns
+    ``{"fiscal_year", "status", "checks": [{name, status, summary, details}], "disclaimer"}``
+    where ``status`` is the worst check status (``pass`` / ``warn`` / ``fail``).
+    Details reference accounts by opaque id and type only.
+    """
+    from ledger_agent.core.accounting.self_audit import run_self_audit
+
+    # Pass this module in, so self_audit never imports api (no import cycle).
+    out = run_self_audit(fiscal_year, sys.modules[__name__]).to_dict()
+    out["disclaimer"] = NOT_TAX_ADVICE_DISCLAIMER
+    return out
+
+
+def reconcile_year(
+    fiscal_year: int, *, persist: bool = False, entity_id: str | None = None
+) -> ReconcileReport:
+    """Pair the active entity's internal-transfer legs for ``fiscal_year`` (R-03).
+
+    Only legs of the entity picked by ``_entity_and_periods`` are read (ARCH-30), and
+    two legs pair only when they sit in different accounts (see ``reconciler``).
+
+    Read-only by default, so report paths (MCP, bridge, summary, parity tests) never
+    write.  ``persist=True`` stores ``is_reconciled=1`` on both legs of every match.
+    """
+    from ledger_agent.core.database import TransactionRepo, init_db
+    from ledger_agent.core.intelligence.reconciler import matched_leg_ids, reconcile
 
     init_db()
-    entity, _ = _entity_and_periods(fiscal_year)
-    txns = _transactions_for_year(fiscal_year)
+    if entity_id is not None:
+        from ledger_agent.core.database import AccountRepo
+        ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+        periods = [f"{fiscal_year}-{m:02d}" for m in range(1, 13)]
+        txns = TransactionRepo.list_for_periods(periods, account_ids=ids) if ids else []
+    else:
+        txns = _transactions_for_year(fiscal_year)
     transfers = [t for t in txns if t.is_transfer]
 
     if not transfers:
         return ReconcileReport(fiscal_year=fiscal_year)
 
     matched_list, unmatched_txns = reconcile(transfers)
+    if persist and matched_list:
+        TransactionRepo.mark_reconciled(matched_leg_ids(matched_list))
     total_xfer = sum(abs(Decimal(str(t.amount))) for t in transfers)
     issues = [
         f"Unmatched transfer {t.date} {t.description!r} ${t.amount}"

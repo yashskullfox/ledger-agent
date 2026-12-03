@@ -100,3 +100,63 @@ class BaseStatementParser(ABC):
         """Return last 4 digits of an account number."""
         cleaned = re.sub(r"\D", "", full_number)
         return cleaned[-4:] if len(cleaned) >= 4 else cleaned
+
+
+# ---------------------------------------------------------------------------
+# C-18: canonical instrument naming
+# ---------------------------------------------------------------------------
+# Option ticker format (one form everywhere: Position.symbol/name, realised-trade
+# symbol and tag, wash-sale key):
+#
+#     "<UNDERLYING> <YYMMDD> <C|P> <STRIKE>"      e.g. "ABC 260717 C 38", "ABC 260717 P 37.5"
+#
+# STRIKE has no trailing zeros. Inputs understood: broker Z "ABC 17JUL26 38 C",
+# OCC compact "ABC260717C00038000", and broker Y text "CALL ABC 07/17/26 38".
+# Anything else (stocks, unknown text) is returned unchanged (stripped, so stock
+# tickers are never altered).
+_MONTHS = {m: i for i, m in enumerate(
+    "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), start=1)}
+_OPT_Z_RE = re.compile(
+    r"^([A-Z][A-Z0-9_.]{0,11})\s+(\d{1,2})([A-Z]{3})(\d{2})\s+(\d+(?:\.\d+)?)\s+([CP])$")
+_OPT_OCC_RE = re.compile(r"^([A-Z][A-Z0-9.]{0,5})\s*(\d{6})([CP])(\d{8})$")
+_OPT_TEXT_RE = re.compile(
+    r"\b(CALL|PUT)\s+([A-Z][A-Z0-9.]{0,5})\s+(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\s+\$?(\d+(?:\.\d+)?)")
+_OPT_NORM_RE = re.compile(r"^[A-Z][A-Z0-9_.]{0,11} \d{6} [CP] \d+(?:\.\d+)?$")
+
+
+def _fmt_strike(raw: str) -> str:
+    d = Decimal(raw)
+    s = format(d.normalize(), "f")
+    return s
+
+
+def normalize_instrument(raw: str | None) -> str:
+    """Return the canonical option ticker for an option contract, else ``raw`` stripped."""
+    if raw is None:
+        return ""
+    s = " ".join(raw.strip().split())
+    u = s.upper()
+    try:
+        if _OPT_NORM_RE.match(u):
+            return u
+        m = _OPT_Z_RE.match(u)
+        if m and m.group(3) in _MONTHS:
+            und, dd, mon, yy, strike, cp = m.groups()
+            return f"{und} {yy}{_MONTHS[mon]:02d}{int(dd):02d} {cp} {_fmt_strike(strike)}"
+        m = _OPT_OCC_RE.match(u)
+        if m:
+            und, ymd, cp, k = m.groups()
+            return f"{und} {ymd} {cp} {_fmt_strike(str(Decimal(k) / 1000))}"
+        m = _OPT_TEXT_RE.search(u)
+        if m:
+            kind, und, mo, dd, yy, strike = m.groups()
+            return (f"{und} {yy[-2:]}{int(mo):02d}{int(dd):02d} {kind[0]} "
+                    f"{_fmt_strike(strike)}")
+    except (InvalidOperation, ValueError):
+        # Best effort: an option description that does not parse keeps its stripped text.
+        pass
+    return s
+
+
+def is_option_instrument(raw: str | None) -> bool:
+    return bool(_OPT_NORM_RE.match(normalize_instrument(raw)))

@@ -45,7 +45,6 @@ from ledger_agent.core.config import (  # noqa: F401
     NOT_TAX_ADVICE_DISCLAIMER,
     OPENAI_MODEL,
     PRIVACY_ENTITY_NAME,
-    PRIVACY_NER,
     REPORT_DATE_FMT,
     REPORT_PERIOD_FMT,
     ROOT_DIR,

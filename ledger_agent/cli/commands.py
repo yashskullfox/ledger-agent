@@ -6,9 +6,9 @@ All heavy logic lives in parsers / intelligence / accounting / reports.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
-from config import STATEMENTS_DIR
 from ledger_agent.cli.prompts import (
     ask_confirm,
     ask_select,
@@ -20,6 +20,7 @@ from ledger_agent.cli.prompts import (
     prompt_statement_file,
     wizard_entity,
 )
+from ledger_agent.core.config import STATEMENTS_DIR
 from ledger_agent.core.database import (
     AccountRepo,
     EntityRepo,
@@ -31,6 +32,8 @@ from ledger_agent.core.database import (
 )
 from ledger_agent.core.exceptions import ParserNotFoundError
 from ledger_agent.core.models import Account, AccountType, Entity, StatementType
+
+log = logging.getLogger(__name__)
 
 
 def cmd_setup() -> Entity:
@@ -66,6 +69,43 @@ def _get_or_setup_entity() -> Entity | None:
     names = [e.name for e in entities]
     choice = ask_select("Select entity:", choices=names)
     return next((e for e in entities if e.name == choice), entities[0])
+
+
+def _entity_account_ids(entity_id: str) -> list[str]:
+    """Account ids owned by ``entity_id`` (ARCH-30 / R-09 entity isolation scope)."""
+    return [a.id for a in AccountRepo.list_for_entity(entity_id)]
+
+
+def _statement_year(stmt) -> int | None:
+    """Fiscal year of a parsed statement: its period's year, else its first txn date."""
+    if stmt.statement_period:
+        try:
+            return int(stmt.statement_period.split("-")[0])
+        except (ValueError, IndexError):
+            pass
+    for t in stmt.transactions:
+        if t.date:
+            return t.date.year
+    return None
+
+
+def _reclassify_withholding(entity_id: str, year: int | None) -> int:
+    """C-15: ARCH-29 partner-withholding reclass (5050/5055 tax payments -> 3040).
+
+    Same call ``api.import_statements`` makes after classification, scoped to one
+    entity and fiscal year.  Best-effort: a failure is logged, never raised.
+    """
+    if not entity_id or not year:
+        return 0
+    try:
+        from ledger_agent.core.accounting.withholding import reclassify_partner_withholding
+        n = reclassify_partner_withholding(entity_id, year)
+        if n:
+            log.info("Reclassified %d partner withholding txn(s) for FY%d", n, year)
+        return n
+    except Exception as rw_exc:
+        log.warning("Withholding reclassification skipped: %s", rw_exc)
+        return 0
 
 
 def cmd_import(pdf_path: str | None = None) -> None:
@@ -159,13 +199,26 @@ def cmd_import(pdf_path: str | None = None) -> None:
     else:
         print_info("  → All transactions pre-classified.")
 
-    all_txns = TransactionRepo.list_for_period(stmt.statement_period)
-    from ledger_agent.core.intelligence.reconciler import reconcile
-    matches, unmatched = reconcile(all_txns)
-    if matches:
-        print_success(f"Reconciled {len(matches)} inter-account transfer(s).")
-    if unmatched:
-        print_warning(f"{len(unmatched)} unmatched transfer(s) – see reconciliation report.")
+    # C-15: partner-withholding reclass right after classification (as in
+    # api.import_statements), before the transfer pass and reconcile.
+    if stmt.transactions and acct.entity_id:
+        _reclassify_withholding(acct.entity_id, _statement_year(stmt))
+
+    # R-10: one core hook (transfer confirm -> PTET link -> persist reconcile).
+    if stmt.transactions and acct.entity_id:
+        from ledger_agent.core import api
+        year = _statement_year(stmt)
+        res = api.post_import(
+            [acct.entity_id], {acct.entity_id: {year}} if year else None
+        ).get(acct.entity_id, {})
+        if res.get("confirmed"):
+            print_success(f"Confirmed {res['confirmed']} internal transfer leg(s).")
+        if res.get("reconciled"):
+            print_success(f"Reconciled {res['reconciled']} inter-account transfer(s).")
+        if res.get("unmatched"):
+            print_warning(
+                f"{res['unmatched']} unmatched transfer(s) – see reconciliation report."
+            )
 
     ImportRegistry.record(str(pdf_path), stmt.parser_id, acct.id, stmt.statement_period)
     print_success(f"Import complete for {stmt.statement_period}!")
@@ -235,7 +288,8 @@ def cmd_transactions(period: str | None = None) -> None:
     if not period:
         period = ask_select("Select period:", choices=periods, default=periods[0])
 
-    txns = TransactionRepo.list_for_period(period)
+    # ARCH-30 / R-09: only the selected entity's rows (the CSV export reuses them).
+    txns = TransactionRepo.list_for_periods([period], account_ids=_entity_account_ids(entity.id))
     from ledger_agent.core.reports.renderer import render_transactions
     render_transactions(txns, title=f"Transactions  –  {period}")
 
@@ -246,10 +300,20 @@ def cmd_transactions(period: str | None = None) -> None:
 
 
 def cmd_classify() -> None:
-    """Interactively classify any unclassified transactions."""
+    """Interactively classify the selected entity's unclassified transactions."""
     init_db()
-    from ledger_agent.core.database import TransactionRepo
-    unclassified = TransactionRepo.list_unclassified()
+    # ARCH-30 / R-09: same entity selection as the other commands (one entity → no
+    # prompt; several → "Select entity:"), but never the setup wizard: with no entity
+    # there is nothing to attribute rows to, so fail closed.
+    if not EntityRepo.list_all():
+        print_warning("No entity configured. Nothing to classify.")
+        return
+    entity = _get_or_setup_entity()
+    if not entity:
+        return
+    unclassified = TransactionRepo.list_unclassified(
+        account_ids=_entity_account_ids(entity.id)
+    )
     if not unclassified:
         print_success("All transactions are classified!")
         return

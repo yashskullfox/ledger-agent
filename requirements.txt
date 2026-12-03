@@ -8,3 +8,6 @@ pandas>=2.3.3
 openpyxl>=3.1.5
 python-dateutil>=2.9.0.post0
 rapidfuzz>=3.14.5
+# Optional AI provider SDKs (backends: local | openai | gemini | anthropic | openai_compatible | ollama):
+# install only what you use, e.g. pip install ledger-agent[openai] / [gemini] / [anthropic]
+# (openai_compatible and ollama reuse the openai SDK).
