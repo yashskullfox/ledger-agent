@@ -53,3 +53,10 @@ BROKER_Z = {"detect": []}                            # broker_z
 OWNER_DRAW_ACCOUNTS = {"last4": [], "partner_by_last4": {}}
 
 COA_EXTRA_KEYWORDS: dict[str, list[str]] = {}  # e.g. {"1110": ["ticker_sec1"], "1120": []}
+
+# The names a real private/institutions.py provides (read by the parsers, owner_draws.py
+# and database.py).  Declared so linters do not report them as unused.
+__all__ = [
+    "BANK_X", "BANK_X2", "BANK_X3", "BANK_X4", "BROKER_Y", "BROKER_Z",
+    "OWNER_DRAW_ACCOUNTS", "COA_EXTRA_KEYWORDS",
+]

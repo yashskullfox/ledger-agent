@@ -360,20 +360,20 @@ def _year_with_income():
 
 def test_k1_allocation_pass(adb):
     from ledger_agent.core import api
-    from ledger_agent.core.accounting.self_audit import check_k1_allocation
+    from ledger_agent.core.accounting.self_audit import check_k1_allocation, k1_inputs
 
     _year_with_income()
-    r = check_k1_allocation(FY, api.generate_form_1065(FY, allow_partial=True))
+    r = check_k1_allocation(api.generate_form_1065(FY, allow_partial=True), *k1_inputs(api, FY))
     assert r.status == "pass"
 
 
 def test_k1_allocation_fail_when_percentages_do_not_sum_to_one(adb, monkeypatch):
     from ledger_agent.core import api
-    from ledger_agent.core.accounting.self_audit import check_k1_allocation
+    from ledger_agent.core.accounting.self_audit import check_k1_allocation, k1_inputs
 
     _year_with_income()
     monkeypatch.setenv("FI_PARTNER_1_PL", "0.60")
-    r = check_k1_allocation(FY, api.generate_form_1065(FY, allow_partial=True))
+    r = check_k1_allocation(api.generate_form_1065(FY, allow_partial=True), *k1_inputs(api, FY))
     assert r.status == "fail"
     assert r.details[0]["issue"] == "percentages_do_not_sum_to_100"
     assert any(d.get("line") == "ordinary_income_loss" for d in r.details)
@@ -381,12 +381,12 @@ def test_k1_allocation_fail_when_percentages_do_not_sum_to_one(adb, monkeypatch)
 
 def test_k1_allocation_fail_when_k1_lines_do_not_tie(adb):
     from ledger_agent.core import api
-    from ledger_agent.core.accounting.self_audit import check_k1_allocation
+    from ledger_agent.core.accounting.self_audit import check_k1_allocation, k1_inputs
 
     _year_with_income()
     f = api.generate_form_1065(FY, allow_partial=True)
     f.interest_income += Decimal("5.00")
-    r = check_k1_allocation(FY, f)
+    r = check_k1_allocation(f, *k1_inputs(api, FY))
     assert r.status == "fail"
     assert r.details == [{"line": "interest_income", "k1_sum_minus_1065": "-5.00"}]
 
@@ -611,9 +611,10 @@ def test_bridge_audit_year_has_no_names_and_matches_api(adb, capsys):
 # ── equity_rollforward (R-04) ─────────────────────────────────────────────────
 
 def _eq(fy=FY):
+    from ledger_agent.core import api
     from ledger_agent.core.accounting.self_audit import check_equity_rollforward
 
-    return check_equity_rollforward(fy)
+    return check_equity_rollforward(api._equity_rollforward_components(fy, None))
 
 
 def test_equity_rollforward_ties_pass(adb):

@@ -153,6 +153,7 @@ def normalize_instrument(raw: str | None) -> str:
             return (f"{und} {yy[-2:]}{int(mo):02d}{int(dd):02d} {kind[0]} "
                     f"{_fmt_strike(strike)}")
     except (InvalidOperation, ValueError):
+        # Best effort: an option description that does not parse keeps its stripped text.
         pass
     return s
 

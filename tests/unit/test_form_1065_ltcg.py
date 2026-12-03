@@ -91,9 +91,9 @@ def _snapshot(db_file, month: int) -> None:
 
 
 def test_ltcg_codes_constant():
-    from ledger_agent.core.api import LTCG_CODES
+    import ledger_agent.core.api as api
 
-    assert {"4011", "5075"} == set(LTCG_CODES)
+    assert {"4011", "5075"} == set(api.LTCG_CODES)
 
 
 def test_ltcg_excluded_from_ordinary_and_counted_once_in_schedule_k(ledger_db):

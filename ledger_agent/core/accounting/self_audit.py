@@ -29,9 +29,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
-from ledger_agent.core.accounting.continuity import (  # noqa: F401
+from ledger_agent.core.accounting.continuity import (
     _dec,
-    _next_period,
     _snapshots,
     find_continuity,
 )
@@ -277,10 +276,17 @@ def check_trade_term_unknown(txns) -> CheckResult:
     )
 
 
-def check_k1_allocation(fiscal_year: int, f1065) -> CheckResult:
-    from ledger_agent.core import api
+def k1_inputs(core, fiscal_year: int) -> tuple[dict, list]:
+    """Partners and their K-1s for :func:`check_k1_allocation`.
 
-    partners = api._build_partners()
+    ``core`` is the ``ledger_agent.core.api`` module, passed in by the caller so this
+    module never imports it (no api <-> self_audit import cycle).
+    """
+    partners = core._build_partners()
+    return partners, [core.generate_k1(fiscal_year, pid, allow_partial=True) for pid in partners]
+
+
+def check_k1_allocation(f1065, partners: dict, k1s: list) -> CheckResult:
     pl_sum = sum((p[2] for p in partners.values()), Decimal("0"))
     cap_sum = sum((p[1] for p in partners.values()), Decimal("0"))
     details = []
@@ -289,7 +295,6 @@ def check_k1_allocation(fiscal_year: int, f1065) -> CheckResult:
         status = "fail"
         details.append({"issue": "percentages_do_not_sum_to_100",
                         "profit_loss_pct_sum": str(pl_sum), "capital_pct_sum": str(cap_sum)})
-    k1s = [api.generate_k1(fiscal_year, pid, allow_partial=True) for pid in partners]
     for line, total in (
         ("ordinary_income_loss", f1065.ordinary_business_income),
         ("net_stcg", f1065.net_short_term_capital_gain),
@@ -344,7 +349,7 @@ def check_income_consistency(
     )
 
 
-def check_equity_rollforward(fiscal_year: int, bs=None) -> CheckResult:
+def check_equity_rollforward(components: tuple) -> CheckResult:
     """R-04: prior year-end equity + NI + contributions (3010) - distributions (3040)
     must equal year-end equity (A - L).  Reports the UNEXPLAINED amount.
 
@@ -352,10 +357,11 @@ def check_equity_rollforward(fiscal_year: int, bs=None) -> CheckResult:
     R-11: unrealised market movement on brokerage holdings is its own component
     (``unrealised_method`` says ``cost_basis`` or ``approximate``), so "unexplained" holds
     only real gaps.
-    """
-    from ledger_agent.core import api
 
-    comp, reason = api._equity_rollforward_components(fiscal_year, bs)
+    ``components`` is ``api._equity_rollforward_components(fiscal_year, bs)``'s result
+    ``(comp, reason)``; the caller computes it, so this module never imports api.
+    """
+    comp, reason = components
     if comp is None:
         return CheckResult("equity_rollforward", "not_applicable", reason)
     un = comp["unexplained"]
@@ -370,22 +376,23 @@ def check_equity_rollforward(fiscal_year: int, bs=None) -> CheckResult:
     )
 
 
-def run_self_audit(fiscal_year: int) -> AuditReport:
-    from ledger_agent.core import api
+def run_self_audit(fiscal_year: int, core) -> AuditReport:
+    """``core`` is the ``ledger_agent.core.api`` module (``api.audit_year`` passes it in),
+    so this module never imports api and there is no import cycle."""
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
     from ledger_agent.core.database import get_conn, init_db
 
     init_db()
-    entity, periods = api._entity_and_periods(fiscal_year)
+    entity, periods = core._entity_and_periods(fiscal_year)
     report = AuditReport(fiscal_year=fiscal_year)
     if not periods:
         report.status = "fail"
         report.checks.append(CheckResult("data_present", "fail", "No statement data for this year."))
         return report
 
-    txns = api._transactions_for_year(fiscal_year)
-    f1065 = api.generate_form_1065(fiscal_year, allow_partial=True)
-    last = api._best_snapshot_period(fiscal_year) or periods[-1]
+    txns = core._transactions_for_year(fiscal_year)
+    f1065 = core.generate_form_1065(fiscal_year, allow_partial=True)
+    last = core._best_snapshot_period(fiscal_year) or periods[-1]
     bs = BalanceSheetBuilder(entity.id, last, pl_periods=periods).build()
 
     with get_conn() as conn:
@@ -398,11 +405,12 @@ def run_self_audit(fiscal_year: int) -> AuditReport:
     report.checks.append(check_owner_draw_candidates(txns))
     report.checks.append(check_tax_payment_ambiguous(txns))
     report.checks.append(check_trade_term_unknown(txns))
-    report.checks.append(check_k1_allocation(fiscal_year, f1065))
+    report.checks.append(check_k1_allocation(f1065, *k1_inputs(core, fiscal_year)))
     from ledger_agent.core.accounting.wash_sale import disallowed_by_term
     _ws = sum(disallowed_by_term(entity_id=entity.id, fiscal_year=fiscal_year), Decimal("0"))
     report.checks.append(check_income_consistency(bs, f1065, wash_sale_disallowed=_ws))
-    report.checks.append(check_equity_rollforward(fiscal_year, bs))
+    eq_components = core._equity_rollforward_components(fiscal_year, bs)
+    report.checks.append(check_equity_rollforward(eq_components))
 
     worst = max((_RANK[c.status] for c in report.checks), default=0)
     report.status = {0: "pass", 1: "warn", 2: "fail"}[worst]

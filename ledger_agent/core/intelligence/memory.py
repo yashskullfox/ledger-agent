@@ -358,6 +358,7 @@ class ClassificationMemory:
             try:
                 os.unlink(tmp_name)
             except OSError:
+                # Best-effort temp-file cleanup; the original error is re-raised below.
                 pass
             raise
 

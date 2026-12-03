@@ -129,6 +129,7 @@ class OpenAIBackend(RemoteAIBackend):
             openai = _import_openai()
             retry_on = (openai.RateLimitError, openai.APITimeoutError)
         except (ImportError, AttributeError):
+            # SDK without these exception classes: call once, without the retry wrapper.
             pass
         if not retry_on:
             return self._create(payload)
