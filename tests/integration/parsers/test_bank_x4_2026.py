@@ -2,7 +2,7 @@
 tests/integration/parsers/test_bank_x4_2026.py
 
 Integration smoke tests for the bank_x4_checking and bank_x4_creditcard parsers
-against the 8 real 2026 USB statement PDFs under statements/2026/.
+against the real 2026 BANK_X4 statement PDFs under statements/2026/.
 
 Skipped automatically when:
   - private/institutions.py is absent (CI without secrets), OR

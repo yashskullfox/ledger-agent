@@ -171,7 +171,7 @@ class BankX4CheckingParser(BaseStatementParser):
 
     _CUST_DEP_RE = re.compile(
         r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})"
-        r"\d{10}"                    # fixed 10-digit ref (USB ACH deposits)
+        r"\d{10}"                    # fixed 10-digit ref (BANK_X4 ACH deposits)
         r"([\d,]+\.\d{2})\s*$",     # amount, no dollar sign
         re.IGNORECASE,
     )
@@ -224,7 +224,7 @@ class BankX4CheckingParser(BaseStatementParser):
                                  period: str) -> list[Transaction]:
         """Parse the 'Customer Deposits' section — ACH deposits without descriptions.
 
-        USB Business Checking statements use this section for direct ACH deposits.
+        BANK_X4 Business Checking statements use this section for direct ACH deposits.
         The line format is: MmmDD<10-digit-ref><amount> (no $ sign, no description).
 
         C-11: these are inflows from customers, so they are pre-coded 4020 Service

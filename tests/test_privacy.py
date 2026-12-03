@@ -768,3 +768,45 @@ class TestPerformance:
         times.sort()
         p95 = times[int(0.95 * len(times))]
         assert p95 < 1.0, f"p95 redaction time {p95:.3f}s exceeds 1s"
+
+
+# ── M-03: explicit scopes for every remote backend ───────────────────────────
+
+@pytest.mark.parametrize("scope", ["openai", "openai_compatible", "gemini", "anthropic", "ollama"])
+def test_backend_scope_is_explicit_and_at_least_full(scope):
+    from ledger_agent.core import privacy as _p
+
+    assert scope in _p._SCOPE_DETECTORS  # explicit, not the .get() fallback
+    assert set(_p._SCOPE_DETECTORS[scope]) >= set(_p._ALL_DETECTORS)
+
+
+def test_backend_classes_use_explicit_scopes():
+    from ledger_agent.core import privacy as _p
+    from ledger_agent.core.intelligence.ai_backend.anthropic_backend import AnthropicBackend
+    from ledger_agent.core.intelligence.ai_backend.openai_backend import (
+        OpenAICompatibleBackend,
+    )
+
+    for cls in (AnthropicBackend, OpenAICompatibleBackend):
+        assert cls._scope in _p._SCOPE_DETECTORS
+
+
+@pytest.mark.parametrize("scope", ["anthropic", "openai_compatible"])
+def test_new_backend_scopes_redact_accounts_and_names(scope, monkeypatch):
+    from ledger_agent.core import privacy as _p
+
+    monkeypatch.setenv("FI_PARTNER_1_NAME", "Zebulon Testpartner")
+    _p._reset_session()
+    _p.refresh_protected_names()
+    try:
+        out, _ = _p.redact(
+            "Zebulon Testpartner wire acct ending 4821 ref 918273645500",  # redaction: allow
+            scope=scope,
+        )
+    finally:
+        monkeypatch.delenv("FI_PARTNER_1_NAME", raising=False)
+        _p._reset_session()
+        _p.refresh_protected_names()
+    low = out.casefold()
+    assert "zebulon" not in low and "testpartner" not in low
+    assert "4821" not in out and "918273645500" not in out  # redaction: allow (synthetic)

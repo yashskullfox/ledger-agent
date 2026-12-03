@@ -85,8 +85,9 @@ TOOL_SCHEMAS: list[dict] = [
                 "allow_partial": {
                     "type": "boolean",
                     "description": (
-                        "If true, skip the R-45 12-month completeness gate warning. "
-                        "Useful for mid-year imports.  Default: false."
+                        "Reserved; currently has no effect (imports never refuse). "
+                        "The completeness gate applies to generate_form_1065 / "
+                        "generate_k1.  Default: false."
                     ),
                     "default": False,
                 },
@@ -127,6 +128,14 @@ TOOL_SCHEMAS: list[dict] = [
                     "type": "integer",
                     "description": "Four-digit fiscal year (e.g. 2024).",
                 },
+                "allow_partial": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, compute provisional figures for a year with missing "
+                        "statements instead of refusing.  Default: false."
+                    ),
+                    "default": False,
+                },
             },
             "required": ["fiscal_year"],
         },
@@ -150,6 +159,14 @@ TOOL_SCHEMAS: list[dict] = [
                     "type": "string",
                     "description": "Canonical partner identifier slug (see api.PARTNERS keys).",
                     "enum": ["partner_1", "partner_2"],
+                },
+                "allow_partial": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, compute provisional figures for a year with missing "
+                        "statements instead of refusing.  Default: false."
+                    ),
+                    "default": False,
                 },
             },
             "required": ["fiscal_year", "partner_id"],
@@ -267,13 +284,21 @@ def call_tool(name: str, arguments: dict, *, allow_pii: bool = False) -> str:
 
     if name == "generate_form_1065":
         year = int(arguments["fiscal_year"])
-        f = api.generate_form_1065(year)
+        allow_partial = bool(arguments.get("allow_partial", False))
+        try:
+            f = api.generate_form_1065(year, allow_partial=allow_partial)
+        except api.IncompleteYearError:
+            raise ValueError(api.INCOMPLETE_YEAR_MESSAGE) from None  # fixed text, client-safe
         return _ok(f, allow_pii=allow_pii)
 
     if name == "generate_k1":
         year = int(arguments["fiscal_year"])
         partner = str(arguments["partner_id"])
-        k1 = api.generate_k1(year, partner)
+        allow_partial = bool(arguments.get("allow_partial", False))
+        try:
+            k1 = api.generate_k1(year, partner, allow_partial=allow_partial)
+        except api.IncompleteYearError:
+            raise ValueError(api.INCOMPLETE_YEAR_MESSAGE) from None  # fixed text, client-safe
         return _ok(k1, allow_pii=allow_pii)
 
     if name == "pte_estimate":

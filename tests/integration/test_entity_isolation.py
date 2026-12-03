@@ -47,14 +47,14 @@ class TestEntityIsolation:
 
     def test_form_1065_carries_entity_name(self):
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         # entity_name must be set (not empty)
         assert f.entity_name, "Form 1065 must carry entity name"
 
     def test_form_1065_total_income_matches_first_entity(self):
         """Only ENTITY_A's transactions should be included (entities[0])."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         # entity A has 5000, entity B has 9000 — should NOT sum both
         assert f.total_income != Decimal("14000.00"), (
             "Form 1065 must NOT sum transactions from multiple entities"

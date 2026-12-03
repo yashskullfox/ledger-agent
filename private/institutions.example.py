@@ -30,6 +30,12 @@ OWNER_DRAW_ACCOUNTS
     accounts at the brokerage; transfers out to these are owner draws (3040),
     not internal transfers. Read by ``ledger_agent/core/intelligence/owner_draws.py``.
     If the name is missing, nothing is reclassified.
+
+COA_EXTRA_KEYWORDS
+    Not a parser dict. Maps a COA code string to extra classifier keywords that
+    are appended to the seeded COA row (e.g. security names for 1110 / 1120).
+    Applied only when a COA row is first inserted; existing DBs keep their rows.
+    If the name is missing, no extras are added.
 """
 # ruff: noqa: N999  (dotted filename is intentional: it is a template, never imported)
 
@@ -45,3 +51,5 @@ BROKER_Z = {"detect": []}                            # broker_z
 # Optional "partner_by_last4": map an owner account's last 4 digits to partner_1 / partner_2;
 # real values only in private/institutions.py.
 OWNER_DRAW_ACCOUNTS = {"last4": [], "partner_by_last4": {}}
+
+COA_EXTRA_KEYWORDS: dict[str, list[str]] = {}  # e.g. {"1110": ["ticker_sec1"], "1120": []}

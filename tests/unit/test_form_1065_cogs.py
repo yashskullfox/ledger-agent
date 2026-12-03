@@ -62,7 +62,7 @@ class TestForm1065CogsStructure:
     def test_cogs_separated_from_deductions(self):
         """5061 must appear in cost_of_goods_sold, NOT in total_deductions."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         assert f.cost_of_goods_sold == Decimal("300.00"), (
             f"COGS should be 300.00, got {f.cost_of_goods_sold}"
         )
@@ -74,7 +74,7 @@ class TestForm1065CogsStructure:
     def test_schedule_k_interest_excluded(self):
         """5030 margin interest must appear in investment_interest_expense, NOT deductions."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         assert f.investment_interest_expense == Decimal("100.00"), (
             f"investment_interest_expense should be 100.00, got {f.investment_interest_expense}"
         )
@@ -85,7 +85,7 @@ class TestForm1065CogsStructure:
     def test_equity_draw_excluded(self):
         """5050 IRS/tax payments must be excluded from deductions (treated as equity draw)."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         # Neither deductions nor cogs should contain 5050
         assert f.total_deductions == Decimal("200.00"), (
             f"5050 must not inflate deductions — expected 200.00, got {f.total_deductions}"
@@ -94,7 +94,7 @@ class TestForm1065CogsStructure:
     def test_gross_profit_computed(self):
         """gross_profit = total_income - cost_of_goods_sold."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         assert f.gross_profit == f.total_income - f.cost_of_goods_sold, (
             "gross_profit should equal income - COGS"
         )
@@ -102,7 +102,7 @@ class TestForm1065CogsStructure:
     def test_ordinary_business_income_uses_gross_profit(self):
         """ordinary_business_income = gross_profit - total_deductions."""
         import ledger_agent.core.api as api
-        f = api.generate_form_1065(2024)
+        f = api.generate_form_1065(2024, allow_partial=True)
         # income=1000, cogs=300, gross_profit=700, deductions=200, obi=500
         assert f.ordinary_business_income == Decimal("500.00"), (
             f"OBI should be 500.00, got {f.ordinary_business_income}"

@@ -240,7 +240,7 @@ def test_form_1065_counts_parsed_customer_deposit_as_income(ledger_db):
     t.account_id = "acct-c11"
     TransactionRepo.bulk_insert([t], ledger_db)
 
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.total_income == Decimal("600")
     assert f.ordinary_business_income == Decimal("600")
 
@@ -253,7 +253,7 @@ def test_form_1065_ignores_the_same_row_when_cash_coded(ledger_db):
     [t] = _x4_customer_deposits("Jan150000000001600.00")  # redaction: allow (synthetic)
     t.account_id, t.coa_code, t.coa_name = "acct-c11", "1000", "Cash & Cash Equivalents"
     TransactionRepo.bulk_insert([t], ledger_db)
-    assert api.generate_form_1065(FY).total_income == Decimal("0")
+    assert api.generate_form_1065(FY, allow_partial=True).total_income == Decimal("0")
 
 
 # ── 5. scripts/reclassify_cash_coded.py ──────────────────────────────────────
@@ -365,9 +365,9 @@ class TestReclassifyScript:
     def test_apply_moves_the_deposit_into_income(self, reclass_db):
         import ledger_agent.core.api as api
         mod = _load_script()
-        assert api.generate_form_1065(FY).total_income == Decimal("500")
+        assert api.generate_form_1065(FY, allow_partial=True).total_income == Decimal("500")
         mod.run(reclass_db, apply=True, audit_fn=lambda *a, **k: None)
-        assert api.generate_form_1065(FY).total_income == Decimal("1100")
+        assert api.generate_form_1065(FY, allow_partial=True).total_income == Decimal("1100")
 
     def test_main_prints_counts_only(self, reclass_db, capsys):
         mod = _load_script()

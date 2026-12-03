@@ -430,9 +430,8 @@ _DEFAULT_COA: list[tuple] = [
     ("1000", "Cash & Cash Equivalents", "asset", None, "", '["cash","checking","deposit","balance"]'),
     ("1010", "Business Checking Account", "asset", "1000", "", '["bank_x","checking","intra_bank_xfer"]'),
     ("1100", "Investment & Brokerage Assets", "asset", None, "", '["broker_y","brokerage","investment"]'),
-    ("1110", "Equity Securities (Long)", "asset", "1100", "", '["snap","cdna","caredx","bought","purchased"]'),  # redaction: allow
-    ("1120", "Other Marketable Securities", "asset", "1100", "",
-     '["kopin","ssr","kinross","solid power","bigbear","oscar","vale"]'),
+    ("1110", "Equity Securities (Long)", "asset", "1100", "", '["bought","purchased"]'),  # redaction: allow
+    ("1120", "Other Marketable Securities", "asset", "1100", "", '[]'),
     ("1200", "Accounts Receivable", "asset", None, "", '[]'),
     ("1300", "Prepaid Expenses", "asset", None, "", '[]'),
     # ── Liabilities ─────────────────────────────────────────────────────────
@@ -489,6 +488,35 @@ _DEFAULT_COA: list[tuple] = [
 ]
 
 
+def _coa_extra_keywords() -> dict[str, list[str]]:
+    """Optional extra COA keywords from gitignored ``private/institutions.py``
+    (``COA_EXTRA_KEYWORDS = {"1110": [...]}``). Missing file/name/bad shape -> {}."""
+    try:
+        from private.institutions import COA_EXTRA_KEYWORDS as _CFG  # type: ignore
+    except ImportError:
+        return {}
+    if not isinstance(_CFG, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for code, kws in _CFG.items():
+        if isinstance(kws, (list, tuple)):
+            out[str(code)] = [k for k in kws if isinstance(k, str) and k.strip()]
+    return out
+
+
+def _seed_rows(extra: dict[str, list[str]] | None = None) -> list[tuple]:
+    """``_DEFAULT_COA`` with *extra* keywords appended per code."""
+    extra = _coa_extra_keywords() if extra is None else extra
+    rows = []
+    for row in _DEFAULT_COA:
+        add = extra.get(row[0])
+        if add:
+            merged = list(json.loads(row[5])) + [k for k in add if k not in json.loads(row[5])]
+            row = (*row[:5], json.dumps(merged))
+        rows.append(row)
+    return rows
+
+
 def _seed_coa(db_path: Path | None = None) -> None:
     """Insert canonical COA rows. INSERT OR IGNORE means safe to call any time —
     existing rows are preserved; new codes are added to live databases too."""
@@ -496,7 +524,7 @@ def _seed_coa(db_path: Path | None = None) -> None:
         conn.executemany(
             "INSERT OR IGNORE INTO coa(code,name,coa_type,parent_code,description,keywords)"
             " VALUES(?,?,?,?,?,?)",
-            _DEFAULT_COA,
+            _seed_rows(),
         )
 
 

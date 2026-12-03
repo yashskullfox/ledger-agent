@@ -52,6 +52,19 @@ class ImportReport:
         return self.failed == 0
 
 
+INCOMPLETE_YEAR_MESSAGE = (
+    "Fiscal year is not complete: statements missing for some months; "
+    "pass allow_partial=True for provisional figures"
+)
+
+
+class IncompleteYearError(ValueError):
+    """Year-end output refused: some month x account has no statement (Q-05).
+
+    The message is fixed text: no account ids, no values.
+    """
+
+
 @dataclass
 class Form1065:
     fiscal_year: int = 0
@@ -69,6 +82,8 @@ class Form1065:
     gross_profit: Decimal = Decimal("0")
     investment_interest_expense: Decimal = Decimal("0")  # Schedule K line 13b
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
+    # Q-05: True when produced with allow_partial=True for a year that is not fully covered.
+    provisional: bool = False
 
 
 @dataclass
@@ -91,6 +106,7 @@ class ScheduleK1:
     distributions: Decimal = Decimal("0")
     distributions_entity_total: Decimal = Decimal("0")
     distributions_basis: str = "allocated_by_capital_pct"
+    provisional: bool = False  # Q-05: see Form1065.provisional
 
     @property
     def ownership_pct(self) -> Decimal:
@@ -204,6 +220,12 @@ def import_statements(
     *,
     allow_partial: bool = False,
 ) -> ImportReport:
+    """Import statement PDFs.
+
+    ``allow_partial`` is reserved and currently a no-op: imports never refuse.  The
+    completeness gate (Q-05) lives on the year-end outputs (``generate_form_1065`` /
+    ``generate_k1``), not on import.
+    """
     import ledger_agent.core.parsers  # noqa: F401 — trigger auto-discovery
     from ledger_agent.core.database import (
         AccountRepo,
@@ -561,11 +583,21 @@ def _compute_net_ltcg(txns) -> Decimal:
     return total
 
 
-def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> Form1065:
+def generate_form_1065(
+    fiscal_year: int,
+    through_period: str | None = None,
+    *,
+    allow_partial: bool = False,
+) -> Form1065:
     """Form 1065 figures for the fiscal year.
 
     ``through_period`` ("YYYY-MM") restricts income/deductions to statements up to and
     including that month — used for quarter-to-date tax estimates.  ``None`` = full year.
+
+    Q-05 completeness gate: a full-year call (``through_period=None``) raises
+    ``IncompleteYearError`` when the year is not fully covered, unless
+    ``allow_partial=True`` (figures are then computed from whatever is imported and the
+    result has ``provisional=True``).
     """
     from ledger_agent.core.database import init_db
 
@@ -573,6 +605,14 @@ def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> F
     entity, periods = _entity_and_periods(fiscal_year)
     if not periods:
         raise ValueError(f"No statement data found for fiscal year {fiscal_year}.")
+    provisional = False
+    if through_period is None:
+        from ledger_agent.core.accounting.period_coverage import compute_period_coverage
+
+        if not compute_period_coverage(entity.id, fiscal_year).is_full_year:
+            if not allow_partial:
+                raise IncompleteYearError(INCOMPLETE_YEAR_MESSAGE)
+            provisional = True
     txns = _transactions_for_year(fiscal_year)
     if through_period is not None:
         if not through_period.startswith(f"{fiscal_year}-"):
@@ -631,6 +671,7 @@ def generate_form_1065(fiscal_year: int, through_period: str | None = None) -> F
         cost_of_goods_sold=cogs,
         gross_profit=gross_pft,
         investment_interest_expense=inv_interest,
+        provisional=provisional,
     )
     log.info(
         "Form1065 %d: income=%s cogs=%s gross_pft=%s deductions=%s ordinary=%s stcg=%s ltcg=%s",
@@ -691,7 +732,11 @@ def _allocate_distributions(
     return out, ("attributed" if n_tagged == n_rows else "partially_attributed")
 
 
-def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
+def generate_k1(
+    fiscal_year: int, partner_id: str, *, allow_partial: bool = False
+) -> ScheduleK1:
+    """Schedule K-1 for one partner.  Refuses an incomplete year like ``generate_form_1065``
+    (``IncompleteYearError``) unless ``allow_partial=True`` (result ``provisional=True``)."""
     # Re-read PARTNERS each call so env-var overrides are picked up at runtime
     partners = _build_partners()
     key = partner_id.lower().strip()
@@ -699,7 +744,7 @@ def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
         # Fixed message: never echo the caller's value.
         raise ValueError("Unknown partner_id")
     name, capital_pct, pl_pct = partners[key]
-    f = generate_form_1065(fiscal_year)
+    f = generate_form_1065(fiscal_year, allow_partial=allow_partial)
 
     tol = Decimal("0.0001")
     pl_map = {k: v[2] for k, v in partners.items()}
@@ -727,6 +772,7 @@ def generate_k1(fiscal_year: int, partner_id: str) -> ScheduleK1:
         distributions=dist_map[key],
         distributions_entity_total=draws.quantize(Decimal("0.01")),
         distributions_basis=dist_basis,
+        provisional=f.provisional,
     )
 
 
@@ -985,7 +1031,7 @@ def pte_estimate(fiscal_year: int, basis: str = "auto") -> PTEEstimate:
     months = 12 if through is None else cov.through_month
     annualize = (Decimal(12) / Decimal(months)) if months < 12 else Decimal("1")
 
-    f = generate_form_1065(fiscal_year, through_period=through)
+    f = generate_form_1065(fiscal_year, through_period=through, allow_partial=True)
     estimator = TaxEstimator(entity.name, fiscal_year)
     # Q-04 / owner decision D1: entity-level state PTET only.  Schedule K portfolio items
     # always count (they used to be dropped whenever ordinary income was positive).
@@ -1247,7 +1293,7 @@ def build_customer_summary(
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
 
     bs = BalanceSheetBuilder(entity.id, best_period, pl_periods=periods).build()
-    f1065 = generate_form_1065(fiscal_year)
+    f1065 = generate_form_1065(fiscal_year, allow_partial=True)
     pte = pte_estimate(fiscal_year)
 
     obi = f1065.ordinary_business_income
