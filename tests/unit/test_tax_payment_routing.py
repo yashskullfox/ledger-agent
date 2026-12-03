@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ledger_agent.core.accounting.withholding import classify_tax_payment
+from ledger_agent.core.intelligence.rules.loader import route_tax_payment
 
 
 @pytest.mark.parametrize("memo,code,tag", [
@@ -26,11 +27,14 @@ from ledger_agent.core.accounting.withholding import classify_tax_payment
 def test_routes(memo, code, tag):
     r = classify_tax_payment(memo)
     assert r is not None and r.code == code and r.tag == tag
+    # The production router (classifier + local backend) must give the same route.
+    assert route_tax_payment(memo) == r
 
 
 @pytest.mark.parametrize("memo", ["FIRST AFFAIRS CHAIRS", "GitHub subscription", "AMAZON 94012"])
 def test_non_tax_memos_not_routed(memo):
     assert classify_tax_payment(memo) is None
+    assert route_tax_payment(memo) is None
 
 
 def test_local_backend_routes_outflows_only():

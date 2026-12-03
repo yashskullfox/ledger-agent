@@ -99,6 +99,7 @@ exclude = ["tests*", "data*", ".venv*", ".agents*", "private*"]
 # so it would be missing from a wheel otherwise).
 [tool.setuptools.package-data]
 "ledger_agent.core" = ["privacy_allowlist.txt"]
+"ledger_agent.core.intelligence.rules" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -291,7 +291,7 @@ def cmd_new(a) -> None:
     s = _board()
     items = _queue_items(s)
     entry = f"**{a.id}** {a.title}"
-    pos = next((k + 1 for k, t in enumerate(items) if a.after and t.startswith(f"**{a.after}**")),
+    pos = next((k + 1 for k, t in enumerate(items) if a.after and f"**{a.after}**" in t),
                len(items))
     items.insert(pos, entry)
     BOARD.write_text(_write_queue(s, items), encoding="utf-8")

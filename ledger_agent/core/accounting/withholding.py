@@ -98,14 +98,27 @@ def classify_tax_payment(description: str | None) -> TaxPaymentRoute | None:
     ``tax_payment_ambiguous``.
     """
     desc = description or ""
-    if _PTET_RE.search(desc):
+    return route_from_cues(
+        ptet=bool(_PTET_RE.search(desc)),
+        payroll=bool(_PAYROLL_CUE_RE.search(desc)),
+        estimated=bool(_ESTIMATED_CUE_RE.search(desc)),
+        marker=bool(_FEDERAL_MARKER_RE.search(desc)),
+        tax_word=bool(re.search(r"\bTAX", desc, re.IGNORECASE)),
+    )
+
+
+def route_from_cues(
+    *, ptet: bool, payroll: bool, estimated: bool, marker: bool, tax_word: bool
+) -> TaxPaymentRoute | None:
+    """The D3 decision table, in one place.  Callers say which cue families matched:
+    :func:`classify_tax_payment` (English cues above) and
+    ``intelligence.rules.loader.route_tax_payment`` (cues from ``rules/<locale>.json``).
+    """
+    if ptet:
         return TaxPaymentRoute(PTET_CODE, PTET_NAME, PTET_TAG)
-    payroll = bool(_PAYROLL_CUE_RE.search(desc))
-    estimated = bool(_ESTIMATED_CUE_RE.search(desc))
-    marker = bool(_FEDERAL_MARKER_RE.search(desc))
     if payroll and not estimated and marker:
         return TaxPaymentRoute(PAYROLL_TAX_CODE, PAYROLL_TAX_NAME)
-    if estimated and not payroll and (marker or re.search(r"\bTAX", desc, re.IGNORECASE)):
+    if estimated and not payroll and (marker or tax_word):
         return TaxPaymentRoute(WITHHOLDING_TARGET_CODE, "Members Distributions / Owner Draws")
     if marker:
         return TaxPaymentRoute(SUSPENSE_CODE, "Unclassified", AMBIGUOUS_TAX_TAG)

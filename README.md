@@ -152,12 +152,14 @@ otherwise it is ignored and the response is redacted. The stdio transport is unc
 
 | Variable                        | Default                 | Description                                       |
 |---------------------------------|-------------------------|---------------------------------------------------|
-| `FI_AI_BACKEND`                 | `local`                 | `local` / `openai` / `gemini`                     |
+| `FI_AI_BACKEND`                 | `local`                 | `local` / `openai` / `gemini` / `anthropic` / `openai_compatible` / `ollama` |
 | `FI_DB_PATH`                    | `data/db/financials.db` | SQLite database path                              |
 | `FI_STATEMENTS_DIR`             | `data/statements/`      | Default statements folder                         |
 | `FI_AI_EGRESS_MODE`             | `redact`                | `redact` / `strict` / `mock` / `passthrough`      |
 | `FI_OPENAI_API_KEY`             | —                       | Required if backend=openai                        |
 | `FI_GEMINI_API_KEY`             | —                       | Required if backend=gemini                        |
+| `FI_ANTHROPIC_API_KEY`          | —                       | backend=anthropic (`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` also accepted) |
+| `FI_OPENAI_BASE_URL`            | —                       | Endpoint for backend=openai_compatible / ollama (key optional) |
 | `FI_AUTO_CLASSIFY_THRESHOLD`    | `85`                    | Fuzzy match score for auto-classification         |
 | `FI_LOCAL_CONFIDENCE_THRESHOLD` | `0.65`                  | Escalation threshold to remote AI                 |
 | `FI_LOG_LEVEL`                  | `INFO`                  | `DEBUG` / `INFO` / `WARNING` / `ERROR`            |

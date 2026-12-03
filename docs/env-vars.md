@@ -24,10 +24,13 @@ Copy `.env.example` → `.env` and fill in your values.
 | `FI_GEMINI_API_KEY` | _(none)_ | When `FI_AI_BACKEND=gemini` | Google Gemini API key |
 | `FI_GEMINI_MODEL` | `gemini-1.5-flash` | No | Gemini model name |
 | `FI_ANTHROPIC_API_KEY` | _(none)_ | When `FI_AI_BACKEND=anthropic` | Anthropic API key (`ANTHROPIC_API_KEY` is accepted as a fallback) |
+| `ANTHROPIC_AUTH_TOKEN` | _(none)_ | Alternative to an API key when `FI_AI_BACKEND=anthropic` | Bearer token passed to the SDK as `auth_token`; used only when no API key variable is set |
 | `FI_ANTHROPIC_MODEL` | `claude-haiku-5-5` | No | Anthropic Claude model name |
 | `FI_ANTHROPIC_EFFORT` | `low` | No | `output_config.effort` sent to Anthropic (`low`/`medium`/`high`); `none` omits it for models that do not support effort |
 | `FI_AUTO_CLASSIFY_THRESHOLD` | `85` | No | Fuzzy match score for auto-classify (0–100) |
 | `FI_LOCAL_CONFIDENCE_THRESHOLD` | `0.65` | No | AI confidence threshold for escalation (0.0–1.0) |
+| `FI_CLASSIFIER_LOCALES` | _(all shipped: `en`, `es`)_ | No | Comma list restricting which local keyword-rule locales load (`ledger_agent/core/intelligence/rules/<locale>.json`) |
+| `FI_AI_ESCALATE_UNMATCHED` | `1` | No | Chained backend: `1` sends rows no local rule matched to the remote model; `0` keeps them in suspense (9999) for review with no remote call |
 | `FI_LOG_LEVEL` | `INFO` | No | Python log level: `DEBUG`, `INFO`, `WARNING`, `ERROR`. Log output on stderr is always redacted; the bridge needs `FI_BRIDGE_DEBUG=1` for `DEBUG` |
 | `FI_LOG_FORMAT` | `rich` | No | Log format: `rich`, `json`, `plain` |
 | `FI_BRIDGE_DEBUG` | `0` | No | Set to `1` to let the JSON-RPC bridge (Form D) honour `FI_LOG_LEVEL=DEBUG`. Without it the bridge refuses DEBUG, caps its logging at INFO and logs one WARNING (no values), because the Java process inherits the bridge's stderr. Even with it, every log line (message, arguments, traceback, stack, extra fields) is redacted before it reaches stderr (P-14) |

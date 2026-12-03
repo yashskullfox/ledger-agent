@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from ledger_agent.core.intelligence.classifier import TRANSFER_CANDIDATE_TAG
+from ledger_agent.core.intelligence.rules.loader import matches_keyword
 from ledger_agent.core.models import (
     AccountSnapshot,
     ParsedStatement,
@@ -58,7 +59,7 @@ def _transfer_flags(desc: str) -> tuple[bool, bool]:
     """
     up = desc.upper()
     kw = _CFG.get("intra_xfer_keywords", []) or []
-    if any(k.upper() in up for k in kw):
+    if matches_keyword(desc, kw):  # C-09: whole-word match
         return True, True
     is_rail = bool(_RAIL_RE.search(up)) and not _FEE_RE.search(up)
     return is_rail, is_rail and any(c in up for c in _OWN_ACCOUNT_CUES)

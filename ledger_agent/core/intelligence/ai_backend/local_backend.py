@@ -14,8 +14,8 @@ expense code, contra-expense netting) — see ``_rule_result`` (C-01).
 Self-learning:
   When a user confirms a classification interactively, the backend:
   - Increments the rule's confirmed_count
-  - Surfaces a prompt suggesting the user commit the updated memory file
-    to version control if confirmed_count crosses thresholds (3, 10, 25).
+  - Writes the updated memory file locally; it is derived from real
+    transactions and must never be committed.
 """
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ import re
 from typing import Any
 
 from ledger_agent.core.intelligence.ai_backend.base import AIBackend
+from ledger_agent.core.intelligence.rules.loader import (
+    fold_accents,
+    keyword_pattern,
+    load_rules,
+    normalize,
+    raw_rules,
+    route_tax_payment,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -66,116 +74,25 @@ def _lw(alternatives: str) -> str:
     return f"{_NOT_LETTER_BEFORE}(?:{alternatives})"
 
 
-# C-13: account names that mark the counterparty of a transfer as the entity's own
-# (the same card-payoff cue the bank parsers use).  "SAVINGS" / "CHECKING" are not
-# markers: a third party's account has those names too.
-_OWN_ACCOUNT_MARKERS = r"CREDIT\s*CARD"
+# M-01: the keyword rules are data (core/intelligence/rules/<locale>.json), loaded per
+# active locale.  Institution-specific intra-bank transfer keywords stay private and
+# are matched first.
+_INTRA_XFER_RULES = [
+    (keyword_pattern(_kw), "9000", "Inter-Account Transfer", True)
+    for _kw in _INTRA_XFER_KEYWORDS
+    if _kw and _kw.strip()
+]
 
-
+# Uncompiled rules (all locales), read by core/privacy.py for its vendor vocabulary.
 _RULES: list[tuple[str, str, str, bool]] = [
-    # Codes and names match _DEFAULT_COA in core/database.py exactly.
-    # Listed most-specific first so the first match wins.
-
-    # Transfers (9000) — institution-specific keywords first, then rail wording that
-    # names an own account.  C-13: ZELLE / WIRE / "TRANSFER TO|FROM" wording alone
-    # also carries third-party payments, so it no longer makes a row internal; it
-    # needs an own-account marker (card payoff).  Bank parsers tag other rail rows
-    # ``transfer_candidate`` and the import-time opposite-leg pass decides those;
-    # brokerage sweeps are matched by the classifier's own-account terms.
     *[(re.escape(_kw), "9000", "Inter-Account Transfer", True) for _kw in _INTRA_XFER_KEYWORDS],
-    (_w(r"(?:TRANSFER\s*(?:INCOMING|INTO|IN|OUTGOING|OUT|TO|FROM)(?:\s*(?:TO|FROM))?"
-        r"|ZELLE\s*(?:TO|FROM)"
-        r"|WIRE\s*(?:INCOMING|IN|OUTGOING|OUT|TRANSFER)(?:\s*(?:TO|FROM))?"
-        r"|(?:PAYMENT|PYMT)\s*(?:TO|FROM))"
-        r"\s*(?:" + _OWN_ACCOUNT_MARKERS + r")"),
-     "9000", "Inter-Account Transfer", True),
-
-    # Members Distributions / Owner Draws (3040)
-    # V7 fix: USATAXPYMT / IRS estimated-tax payments are partner draws on a
-    # pass-through LLC (ENTITY_A files Form 1065) — NOT a corporate income-tax
-    # expense. Booking them as 5050 overstated operating expenses and understated
-    # equity distributions. Reclassify to COA 3040 so they appear on the equity
-    # schedule and are excluded from the income-statement expense lines.
-    (_w(r"IRS\s*USATAXPYMT"), "3040", "Members Distributions / Owner Draws", False),
-    (_w(r"USATAXPYMT"), "3040", "Members Distributions / Owner Draws", False),
-    (_w(r"IRS"), "3040", "Members Distributions / Owner Draws", False),
-
-    # State & Local Taxes (5055)
-    (_w(r"STATE\s*TAX(?:ES)?|DEPT\s*OF\s*(?:REVENUE|REV)"), "5055", "State & Local Taxes", False),
-
-    # Payroll & Wages (5021) vs Payroll Tax (5040) — order matters: vendor rule first
-    (_w(r"ADP\s*PAYROLL|GUSTO"), "5021", "Payroll & Wages", False),
-    # Intuit Payroll (QuickBooks Payroll) = wages
-    (_w(r"PAYROLL\s+INTUIT|INTUIT\s+PAYROLL"), "5021", "Payroll & Wages", False),
-    (_w(r"PAYROLL"), "5040", "Payroll Tax Expense", False),
-
-    # Software & Subscriptions (5010)
-    (_w(r"QUICKBOOKS") + "|" + _w(r"INTUIT") + r"(?!\s*TRAN)",
-     "5010", "Software & Subscriptions", False),
-    (_lw(r"GOOGLE\s*(?:WORKSPACE|LLC|FI|STO|PAYME)") + r"(?!\s*ADS)",
-     "5010", "Software & Subscriptions", False),
-    # GOOGLE *FI, GOOGLE *YOUTUBE, etc.
-    (_lw(r"GOOGLE\s*\*") + r"(?!\s*ADS)", "5010", "Software & Subscriptions", False),
-    (_w(r"YOUTUBE|DUCKDUCKGO|IONOS|WASHPOST|I3\s*BROADBAND|I3BROADBAND|APPLE\s*INC"),
-     "5010", "Software & Subscriptions", False),
-    (_w(r"MICROSOFT|MSFT"), "5010", "Software & Subscriptions", False),
-    (_w(r"ADOBE"), "5010", "Software & Subscriptions", False),
-    (_w(r"DROPBOX|BOX\.COM"), "5010", "Software & Subscriptions", False),
-    # Bare "TEAMS" is too generic (any sports / staffing "TEAMS"); "MICROSOFT TEAMS"
-    # is already caught by the MICROSOFT rule above.
-    (_w(r"ZOOM|WEBEX|MS\s*TEAMS"), "5010", "Software & Subscriptions", False),
-    (_w(r"SLACK"), "5010", "Software & Subscriptions", False),
-    (_w(r"GITHUB|GITLAB"), "5010", "Software & Subscriptions", False),
-    (_w(r"AWS|AMAZON\s*WEB\s*SERVICES|AZURE|GCP|GOOGLE\s*CLOUD"),
-     "5010", "Software & Subscriptions", False),
-
-    # Legal & Professional Fees (5071)
-    (_w(r"INCFILE|BIZEE|REGISTERED\s*AGENT|NORTHWEST\s*REGISTERED"),
-     "5071", "Legal & Professional Fees", False),
-    (_w(r"LEGALZOOM|ROCKET\s*LAWYER|HACKING\s*LAW|LAW|ATTORNEY"),
-     "5071", "Legal & Professional Fees", False),
-
-    # Bank & Transaction Fees (5020)
-    (_w(r"SERVICE\s*CHARGE(?:S)?|MONTHLY\s*FEE(?:S)?|BANK\s*FEE(?:S)?"), "5020", "Bank & Transaction Fees", False),
-    (_w(r"TRAN\s*FEE(?:S)?|WIRE\s*FEE(?:S)?|NSF\s*FEE(?:S)?"), "5020", "Bank & Transaction Fees", False),
-    (_lw(r"INTUIT\s*TRAN"), "5020", "Bank & Transaction Fees", False),
-
-    # Margin Interest Expense (5030)
-    (_w(r"MARGIN\s*INTEREST"), "5030", "Margin Interest Expense", False),
-
-    # Advertising & Marketing (5031)
-    (_w(r"META\s*ADS|FACEBOOK\s*ADS|INSTAGRAM\s*ADS"), "5031", "Advertising & Marketing", False),
-    # A bare "TWITTER" charge is not necessarily advertising (subscriptions,
-    # any merchant name containing the word): require the ads qualifier.
-    (_w(r"TWITTER(?:\s*ONLINE)?\s*ADS|X\.COM\s*ADS|GOOGLE\s*ADS"),
-     "5031", "Advertising & Marketing", False),
-
-    # Office & Shipping Supplies (5061)
-    (_w(r"OFFICE\s*DEPOT|STAPLES|SAMS\s*CLUB|SAMSCLUB|EPSON")
-     + "|" + _w(r"AMAZON") + r"(?!\s*WEB)",
-     "5061", "Office & Shipping Supplies", False),
-    # USPSPO = USPS post office counter
-    (_w(r"FEDEX|UPS|USPS(?:PO)?"), "5061", "Office & Shipping Supplies", False),
-
-    # Travel & Transportation (5100)
-    # A bare "DELTA" / "SOUTHWEST" also names dental plans, faucets, gas
-    # utilities and banks: require the airline qualifier (AIR / AIRLINES).
-    (_w(r"(?:DELTA|UNITED|SOUTHWEST|AMERICAN)\s*(?:AIRLINES|AIRLINE|AIRWAYS|AIR)"),
-     "5100", "Travel & Transportation", False),
-    (_w(r"UBER|LYFT|TAXI"), "5100", "Travel & Transportation", False),
-    (_w(r"MARRIOTT|HILTON|HYATT|AIRBNB"), "5100", "Travel & Transportation", False),
-
-    # Revenue / income — inflows only (see classify_transaction)
-    (_w(r"DIVIDEND(?:S)?") + "|" + _lw(r"DIV\s*REINV"), "4021", "Dividend Income", False),
-    (_w(r"INTEREST\s*(?:EARNED|CREDIT(?:ED|S)?)"), "4031", "Interest Income", False),
-    (_w(r"REALIZED\s*(?:GAIN(?:S)?|LOSS(?:ES)?)|PROCEEDS\s*FROM\s*SALE(?:S)?"),
-     "4010", "Realised Trading Gains", False),
+    *raw_rules(),
 ]
 
-_COMPILED_RULES = [
-    (re.compile(pat, re.IGNORECASE), code, name, xfer)
-    for pat, code, name, xfer in _RULES
-]
+
+def _active_rules() -> list[tuple[re.Pattern[str], str, str, bool]]:
+    return [*_INTRA_XFER_RULES, *load_rules()]
+
 
 # Letter runs of a description, for word-level fuzzy matching.
 _WORD_RE = re.compile(r"[^\W\d_]+")
@@ -246,9 +163,7 @@ class LocalBackend(AIBackend):
 
         # 0. C-05 / D3: federal / PTET tax payments (outflows) route by memo cue.
         if amount < 0:
-            from ledger_agent.core.accounting.withholding import classify_tax_payment
-
-            tax = classify_tax_payment(description)
+            tax = route_tax_payment(description)  # M-07: locale-driven cues
             if tax is not None:
                 if tax.code == "9999":  # ambiguous: leave for review, never auto-book
                     return {
@@ -264,8 +179,10 @@ class LocalBackend(AIBackend):
                 )
 
         # 1. Keyword rules (sign-aware, C-01)
-        for pattern, code, name, xfer in _COMPILED_RULES:
-            if not pattern.search(desc_up):
+        desc_norm = normalize(description)
+        desc_fold = fold_accents(description)
+        for pattern, code, name, xfer in _active_rules():
+            if not (pattern.search(desc_norm) or pattern.search(desc_fold)):
                 continue
             if amount < 0 and code.startswith("4"):
                 counterpart = _OUTFLOW_COUNTERPART.get(code)
@@ -285,7 +202,6 @@ class LocalBackend(AIBackend):
                 "INCFILE": ("5071", "Legal & Professional Fees", False),
                 "QUICKBOOKS": ("5010", "Software & Subscriptions", False),
                 "GOOGLE": ("5010", "Software & Subscriptions", False),
-                "IRS": ("5050", "Federal Income Tax Expense", False),
                 "PAYROLL": ("5021", "Payroll & Wages", False),
                 "AMAZON": ("5061", "Office & Shipping Supplies", False),
             }
@@ -319,6 +235,7 @@ class LocalBackend(AIBackend):
                 "coa_name": "Service Revenue",
                 "is_transfer": False,
                 "confidence": 0.30,
+                "unmatched": True,
                 "reason": "Positive amount → likely revenue (manual review needed)",
             }
         return {
@@ -326,6 +243,7 @@ class LocalBackend(AIBackend):
             "coa_name": "Uncategorized Expense",
             "is_transfer": False,
             "confidence": 0.20,
+            "unmatched": True,
             "reason": "No pattern matched – please classify manually",
         }
 

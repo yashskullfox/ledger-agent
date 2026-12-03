@@ -23,7 +23,9 @@ Environment variables (prefix: FI_):
                             ollama default http://localhost:11434/v1)
   FI_GEMINI_API_KEY         Gemini API key (required if FI_AI_BACKEND=gemini)
   FI_ANTHROPIC_API_KEY      Anthropic API key (required if FI_AI_BACKEND=anthropic;
-                            ANTHROPIC_API_KEY is accepted as a fallback)
+                            ANTHROPIC_API_KEY is accepted as a fallback;
+                            ANTHROPIC_AUTH_TOKEN is accepted as a bearer token
+                            when no API key is set)
   FI_OPENAI_MODEL           OpenAI model (default gpt-4o-mini; llama3.1 for
                             openai_compatible/ollama)
   FI_GEMINI_MODEL           Gemini model (default gemini-1.5-flash)
@@ -86,7 +88,7 @@ def _assert_no_hardcoded_secrets() -> None:
         r"ghp_[A-Za-z0-9]{36,}",  # GitHub PAT
         r"(?i)password\s*=\s*['\"][^'\"]{6,}",  # hardcoded password
     ]
-    src = Path(__file__).read_text()
+    src = Path(__file__).read_text(encoding="utf-8")
     for pat in _bad_patterns:
         if re.search(pat, src):
             raise RuntimeError(
@@ -156,7 +158,7 @@ ANTHROPIC_EFFORT = _env_str("FI_ANTHROPIC_EFFORT", "low").lower()
 _AI_KEY_VARS: dict[str, tuple[str, ...]] = {
     "openai": ("FI_OPENAI_API_KEY",),
     "gemini": ("FI_GEMINI_API_KEY",),
-    "anthropic": ("FI_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    "anthropic": ("FI_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     "openai_compatible": ("FI_OPENAI_API_KEY",),
     "ollama": ("FI_OPENAI_API_KEY",),
 }
@@ -172,7 +174,12 @@ def _first_env(*keys: str) -> str | None:
 
 def anthropic_api_key() -> str | None:
     """FI_ANTHROPIC_API_KEY, else ANTHROPIC_API_KEY, else None."""
-    return _first_env(*_AI_KEY_VARS["anthropic"])
+    return _first_env("FI_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")
+
+
+def anthropic_auth_token() -> str | None:
+    """ANTHROPIC_AUTH_TOKEN (bearer credential), else None."""
+    return _first_env("ANTHROPIC_AUTH_TOKEN")
 
 
 def openai_compatible_api_key() -> str | None:

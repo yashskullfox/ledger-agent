@@ -543,3 +543,38 @@ class TestOpenAIInitChain:
         )
         with pytest.raises(ImportError):
             OpenAICompatibleBackend()
+
+
+class TestAnthropicAuthToken:
+    _VARS = ("FI_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+    def _clear(self, monkeypatch):
+        for v in self._VARS:
+            monkeypatch.delenv(v, raising=False)
+
+    @pytest.mark.parametrize("var", _VARS)
+    def test_validate_accepts_each_variable(self, monkeypatch, var):
+        self._clear(monkeypatch)
+        monkeypatch.setenv(var, "test-key-not-real")
+        _cfg.validate_ai_config("anthropic")  # must not raise
+
+    def test_validate_fails_closed_when_none_set(self, monkeypatch):
+        self._clear(monkeypatch)
+        with pytest.raises(ValueError, match="ANTHROPIC_AUTH_TOKEN"):
+            _cfg.validate_ai_config("anthropic")
+
+    def test_token_only_uses_auth_token_kwarg(self, monkeypatch, fake_sdks):
+        self._clear(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token-not-real")
+        backend = ai_backend.build_backend("anthropic")
+        kwargs = backend._remote._client.init_kwargs
+        assert kwargs["auth_token"] == "test-token-not-real"
+        assert "api_key" not in kwargs
+
+    def test_api_key_wins_over_token(self, monkeypatch, fake_sdks):
+        self._clear(monkeypatch)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token-not-real")
+        kwargs = ai_backend.build_backend("anthropic")._remote._client.init_kwargs
+        assert kwargs["api_key"] == "test-key-not-real"
+        assert "auth_token" not in kwargs

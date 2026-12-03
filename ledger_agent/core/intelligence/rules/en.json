@@ -1,0 +1,226 @@
+{
+ "locale": "en",
+ "rules": [
+  {
+   "pattern": "{LB}(?:(?:TRANSFER\\s*(?:INCOMING|INTO|IN|OUTGOING|OUT|TO|FROM)(?:\\s*(?:TO|FROM))?|ZELLE\\s*(?:TO|FROM)|WIRE\\s*(?:INCOMING|IN|OUTGOING|OUT|TRANSFER)(?:\\s*(?:TO|FROM))?|(?:PAYMENT|PYMT)\\s*(?:TO|FROM))\\s*(?:CREDIT\\s*CARD)){LA}",
+   "code": "9000",
+   "name": "Inter-Account Transfer",
+   "transfer": true
+  },
+  {
+   "pattern": "{LB}(?:IRS\\s*USATAXPYMT){LA}",
+   "code": "3040",
+   "name": "Members Distributions / Owner Draws",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:USATAXPYMT){LA}",
+   "code": "3040",
+   "name": "Members Distributions / Owner Draws",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:IRS){LA}",
+   "code": "3040",
+   "name": "Members Distributions / Owner Draws",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:STATE\\s*TAX(?:ES)?|DEPT\\s*OF\\s*(?:REVENUE|REV)){LA}",
+   "code": "5055",
+   "name": "State & Local Taxes",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:ADP\\s*PAYROLL|GUSTO){LA}",
+   "code": "5021",
+   "name": "Payroll & Wages",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:PAYROLL\\s+INTUIT|INTUIT\\s+PAYROLL){LA}",
+   "code": "5021",
+   "name": "Payroll & Wages",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:PAYROLL){LA}",
+   "code": "5040",
+   "name": "Payroll Tax Expense",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:QUICKBOOKS){LA}|{LB}(?:INTUIT){LA}(?!\\s*TRAN)",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:GOOGLE\\s*(?:WORKSPACE|LLC|FI|STO|PAYME))(?!\\s*ADS)",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:GOOGLE\\s*\\*)(?!\\s*ADS)",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:YOUTUBE|DUCKDUCKGO|IONOS|WASHPOST|I3\\s*BROADBAND|I3BROADBAND|APPLE\\s*INC){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:MICROSOFT|MSFT){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:ADOBE){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:DROPBOX|BOX\\.COM){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:ZOOM|WEBEX|MS\\s*TEAMS){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:SLACK){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:GITHUB|GITLAB){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:AWS|AMAZON\\s*WEB\\s*SERVICES|AZURE|GCP|GOOGLE\\s*CLOUD){LA}",
+   "code": "5010",
+   "name": "Software & Subscriptions",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:INCFILE|BIZEE|REGISTERED\\s*AGENT|NORTHWEST\\s*REGISTERED){LA}",
+   "code": "5071",
+   "name": "Legal & Professional Fees",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:LEGALZOOM|ROCKET\\s*LAWYER|HACKING\\s*LAW|LAW|ATTORNEY){LA}",
+   "code": "5071",
+   "name": "Legal & Professional Fees",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:SERVICE\\s*CHARGE(?:S)?|MONTHLY\\s*FEE(?:S)?|BANK\\s*FEE(?:S)?){LA}",
+   "code": "5020",
+   "name": "Bank & Transaction Fees",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:TRAN\\s*FEE(?:S)?|WIRE\\s*FEE(?:S)?|NSF\\s*FEE(?:S)?){LA}",
+   "code": "5020",
+   "name": "Bank & Transaction Fees",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:INTUIT\\s*TRAN)",
+   "code": "5020",
+   "name": "Bank & Transaction Fees",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:MARGIN\\s*INTEREST){LA}",
+   "code": "5030",
+   "name": "Margin Interest Expense",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:META\\s*ADS|FACEBOOK\\s*ADS|INSTAGRAM\\s*ADS){LA}",
+   "code": "5031",
+   "name": "Advertising & Marketing",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:TWITTER(?:\\s*ONLINE)?\\s*ADS|X\\.COM\\s*ADS|GOOGLE\\s*ADS){LA}",
+   "code": "5031",
+   "name": "Advertising & Marketing",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:OFFICE\\s*DEPOT|STAPLES|SAMS\\s*CLUB|SAMSCLUB|EPSON){LA}|{LB}(?:AMAZON){LA}(?!\\s*WEB)",
+   "code": "5061",
+   "name": "Office & Shipping Supplies",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:FEDEX|UPS|USPS(?:PO)?){LA}",
+   "code": "5061",
+   "name": "Office & Shipping Supplies",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:(?:DELTA|UNITED|SOUTHWEST|AMERICAN)\\s*(?:AIRLINES|AIRLINE|AIRWAYS|AIR)){LA}",
+   "code": "5100",
+   "name": "Travel & Transportation",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:UBER|LYFT|TAXI){LA}",
+   "code": "5100",
+   "name": "Travel & Transportation",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:MARRIOTT|HILTON|HYATT|AIRBNB){LA}",
+   "code": "5100",
+   "name": "Travel & Transportation",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:DIVIDEND(?:S)?){LA}|{LB}(?:DIV\\s*REINV)",
+   "code": "4021",
+   "name": "Dividend Income",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:INTEREST\\s*(?:EARNED|CREDIT(?:ED|S)?)){LA}",
+   "code": "4031",
+   "name": "Interest Income",
+   "transfer": false
+  },
+  {
+   "pattern": "{LB}(?:REALIZED\\s*(?:GAIN(?:S)?|LOSS(?:ES)?)|PROCEEDS\\s*FROM\\s*SALE(?:S)?){LA}",
+   "code": "4010",
+   "name": "Realised Trading Gains",
+   "transfer": false
+  } ],
+ "tax_cues": {
+  "fold_accents": false,
+  "ptet": [
+   "{LB}(?:MO[\\s\\-]?PTE|PTET|PTE\\s+TAX(?:ES)?){LA}",
+   "{LB}PTE{LA}.*(?:DEPT\\s*OF\\s*REV|STATE|\\bDOR\\b)",
+   "(?:DEPT\\s*OF\\s*REV|STATE|\\bDOR\\b).*{LB}PTE{LA}"
+  ],
+  "payroll": ["(?<!\\d)94[0-5](?!\\d)", "{LB}PAYROLL{LA}"],
+  "estimated": ["1040[\\s\\-]?ES", "{LB}EST\\.?\\s+TAX", "{LB}ESTIMATED{LA}"],
+  "federal_marker": ["USATAXPYMT", "EFTPS", "{LB}IRS{LA}", "FEDERAL\\s+TAX", "QUARTERLY\\s+TAX"],
+  "tax_word": "\\bTAX"
+ }
+}

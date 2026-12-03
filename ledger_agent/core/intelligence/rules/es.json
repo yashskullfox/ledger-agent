@@ -1,0 +1,32 @@
+{
+ "locale": "es",
+ "rules": [
+  {"pattern": "{LB}(?:NOMINA|SUELDOS?|SALARIOS?|PAGO\\s*DE\\s*NOMINA){LA}",
+   "code": "5021", "name": "Payroll & Wages", "transfer": false},
+  {"pattern": "{LB}(?:IMPUESTOS?\\s*ESTATAL(?:ES)?|HACIENDA\\s*ESTATAL){LA}",
+   "code": "5055", "name": "State & Local Taxes", "transfer": false},
+  {"pattern": "{LB}(?:ALQUILER|ARRENDAMIENTO|RENTA\\s*DE\\s*OFICINA){LA}",
+   "code": "5080", "name": "Other Operating Expenses", "transfer": false},
+  {"pattern": "{LB}(?:COMISION(?:ES)?\\s*BANCARIAS?|COMISION\\s*MENSUAL|CARGOS?\\s*BANCARIOS?|CUOTA\\s*DE\\s*MANTENIMIENTO){LA}",
+   "code": "5020", "name": "Bank & Transaction Fees", "transfer": false},
+  {"pattern": "{LB}(?:ABOGADOS?|HONORARIOS\\s*LEGALES|NOTARIA){LA}",
+   "code": "5071", "name": "Legal & Professional Fees", "transfer": false},
+  {"pattern": "{LB}(?:PUBLICIDAD){LA}",
+   "code": "5031", "name": "Advertising & Marketing", "transfer": false},
+  {"pattern": "{LB}(?:SUSCRIPCION|SUSCRIPCIONES){LA}",
+   "code": "5010", "name": "Software & Subscriptions", "transfer": false},
+  {"pattern": "{LB}(?:DIVIDENDOS?){LA}",
+   "code": "4021", "name": "Dividend Income", "transfer": false} ],
+ "tax_cues": {
+  "fold_accents": true,
+  "ptet": [
+   "{LB}(?:PTET|PTE\\s+IMPUESTOS?|IMPUESTOS?\\s+PTE){LA}",
+   "{LB}PTE{LA}.*(?:HACIENDA|ESTATAL|\\bDOR\\b)",
+   "(?:HACIENDA|ESTATAL|\\bDOR\\b).*{LB}PTE{LA}"
+  ],
+  "payroll": ["(?<!\\d)94[0-5](?!\\d)", "{LB}NOMINA{LA}"],
+  "estimated": ["1040[\\s\\-]?ES", "{LB}(?:PAGO|IMPUESTOS?)\\s+ESTIMADOS?{LA}", "{LB}ESTIMADOS?{LA}"],
+  "federal_marker": ["USATAXPYMT", "EFTPS", "{LB}IRS{LA}", "IMPUESTOS?\\s+FEDERAL(?:ES)?", "HACIENDA\\s+FEDERAL", "IMPUESTOS?\\s+TRIMESTRAL(?:ES)?"],
+  "tax_word": "\\bIMPUESTO"
+ }
+}
