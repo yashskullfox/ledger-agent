@@ -112,7 +112,7 @@ def _split(monkeypatch):
 def _k1s():
     from ledger_agent.core.api import generate_k1
 
-    return generate_k1(2024, "partner_1"), generate_k1(2024, "partner_2")
+    return generate_k1(2024, "partner_1", allow_partial=True), generate_k1(2024, "partner_2", allow_partial=True)
 
 
 def test_attributed(db, monkeypatch):

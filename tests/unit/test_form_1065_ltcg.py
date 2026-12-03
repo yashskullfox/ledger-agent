@@ -104,7 +104,7 @@ def test_ltcg_excluded_from_ordinary_and_counted_once_in_schedule_k(ledger_db):
     _txn(ledger_db, "ltg", 3, "500", "4011")     # long-term gain
     _txn(ledger_db, "ltl", 3, "-200", "5075")    # long-term loss
 
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
 
     assert f.total_income == Decimal("1000")
     assert f.total_deductions == Decimal("100")
@@ -119,7 +119,7 @@ def test_ltcg_only_ledger_has_zero_ordinary_income(ledger_db):
     _txn(ledger_db, "ltg", 2, "700", "4011")
     _txn(ledger_db, "ltl", 2, "-300", "5075")
 
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
 
     assert f.total_income == Decimal("0")
     assert f.total_deductions == Decimal("0")
@@ -135,7 +135,7 @@ def test_through_period_excludes_later_months(ledger_db):
     _txn(ledger_db, "ltg-apr", 4, "50", "4011")
 
     q1 = api.generate_form_1065(FY, through_period=f"{FY}-03")
-    full = api.generate_form_1065(FY)
+    full = api.generate_form_1065(FY, allow_partial=True)
 
     assert q1.ordinary_business_income == Decimal("1000")
     assert q1.net_long_term_capital_gain == Decimal("0")
@@ -159,7 +159,7 @@ def test_wash_sale_disallowance_skipped_for_partial_year(ledger_db, tmp_path, mo
     monkeypatch.setenv("FI_WASH_SALE_CSV", str(csv_file))
     _txn(ledger_db, "rev", 3, "1000", "4020")
 
-    full = api.generate_form_1065(FY)
+    full = api.generate_form_1065(FY, allow_partial=True)
     dec = api.generate_form_1065(FY, through_period=f"{FY}-12")
     partial = api.generate_form_1065(FY, through_period=f"{FY}-03")
 

@@ -55,7 +55,7 @@ def test_refund_nets_in_both(seeded):
     import ledger_agent.core.api as api
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
 
-    f = api.generate_form_1065(2024)
+    f = api.generate_form_1065(2024, allow_partial=True)
     assert f.total_deductions == D("170.00")  # 200 expense - 30 refund
     bs = BalanceSheetBuilder("e1", "2024-06", pl_periods=["2024-06"]).build()
     line = next(x for x in bs.lines if x.coa_code == "5010")
@@ -67,7 +67,7 @@ def test_bs_ni_and_book_income_agree(seeded):
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
     from ledger_agent.core.accounting.self_audit import check_income_consistency
 
-    f = api.generate_form_1065(2024)
+    f = api.generate_form_1065(2024, allow_partial=True)
     bs = BalanceSheetBuilder("e1", "2024-06", pl_periods=["2024-06"]).build()
     book = (f.ordinary_business_income + f.net_short_term_capital_gain
             + f.net_long_term_capital_gain + f.dividend_income + f.interest_income

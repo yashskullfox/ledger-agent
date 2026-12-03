@@ -37,7 +37,7 @@ def _fake(code="9000", name="Inter-Account Transfer", xfer=True):
     class _Fake:
         backend_name = "fake"
 
-        def classify_transaction(self, description, amount):
+        def classify_transaction(self, description, amount, context=None):
             return {"coa_code": code, "coa_name": name, "is_transfer": xfer,
                     "confidence": 0.99}
 

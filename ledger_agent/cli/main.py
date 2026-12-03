@@ -202,7 +202,9 @@ def cmd_form1065(args: list[str]) -> int:
 
     api = _import_api()
     try:
-        f = api.generate_form_1065(year)
+        f = api.generate_form_1065(year, allow_partial="--allow-partial" in args)
+        if f.provisional:
+            _print("[yellow]PROVISIONAL: statements are missing for some months.[/yellow]")
         _print(f"\n[bold cyan]Form 1065 — {f.entity_name} ({f.fiscal_year})[/bold cyan]")
         _print(f"  Total Income:              ${f.total_income:>12,.2f}")
         _print(f"  Total Deductions:          ${f.total_deductions:>12,.2f}")
@@ -231,7 +233,9 @@ def cmd_k1(args: list[str]) -> int:
 
     api = _import_api()
     try:
-        k1 = api.generate_k1(year, partner)
+        k1 = api.generate_k1(year, partner, allow_partial="--allow-partial" in args)
+        if k1.provisional:
+            _print("[yellow]PROVISIONAL: statements are missing for some months.[/yellow]")
         _print(f"\n[bold cyan]Schedule K-1 — {k1.partner_name} ({k1.ownership_pct:.0%}) — {k1.fiscal_year}[/bold cyan]")  # redaction: allow (format specifier, not a real percent)
         _print(f"  Ordinary Income/Loss:      ${k1.ordinary_income_loss:>12,.2f}")
         _print(f"  Net Short-Term Cap. Gain:  ${k1.net_stcg:>12,.2f}")

@@ -235,7 +235,7 @@ def test_form_1065_long_term_trades_only_in_net_ltcg(ledger_db, monkeypatch):
         t.account_id = "acct-term"
     TransactionRepo.bulk_insert(sells, ledger_db)
 
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
 
     assert f.net_long_term_capital_gain == Decimal("600.00")
     assert f.net_short_term_capital_gain == Decimal("250.00")

@@ -1,7 +1,7 @@
 # AGENTS.md — ledger-agent
 > Pseudonyms only in tracked files: `ENTITY_A`, `PARTNER_1/2`, `BANK_X/X2/X3/X4`, `BROKER_Y/Z`, `TICKER_SEC1/2`, `acct_****1234`.  
 > Real values live in `data/`, `statements/`, `private/` (all gitignored).  
-> **Last reviewed 2026-10-28.** Full work history → `docs/requirement-and-review-feedback.md`. Consultant onboarding → `docs/REQUIREMENTS.md`.
+> **Last reviewed 2026-12-02.** Board → `docs/board.md`. Work record → `docs/requirement-and-review-feedback.md`. Consultant onboarding → `docs/REQUIREMENTS.md`.
 
 ---
 
@@ -32,7 +32,7 @@ All four forms must produce identical numbers. Divergence > $1 is P0 (R-51 / ARC
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q                                               # 2314 passed, 0 xfailed (no known egress leaks), 0 failed (2026-11-30)
+pytest -q                                               # 2356 passed; integration + architecture 238 (2026-12-02)
 python scripts/check_doc_redaction.py --strict --all-tracked  # must stay at 0 hits
 ```
 
@@ -42,70 +42,15 @@ The 0-skipped result holds only when `data/db/financials.db` exists. `tests/inte
 
 ---
 
-## 4. Repository layout (verified 2026-10-28)
+## 4. Layout
 
-```
-ledger_agent/core/
-  api.py                ← 7 public functions + record_pte_payment (single source of truth)
-  database.py           ← SQLite; SCHEMA_VERSION=9
-  models.py             ← Entity/Account/Transaction/Position/Snapshot/PositionType
-  parsers/              ← bank_x{,2,3,4}_checking, bank_x4_creditcard,
-                           broker_y_brokerage, broker_z  (+base, registry)
-  accounting/           ← balance_sheet, continuity, tax_estimator, wash_sale, withholding
-  intelligence/         ← classifier.py (CLASSIFIER_VERSION="1.0")
-  reports/renderer.py   ← export_balance_sheet_json (writes *.coverage.json)
-  privacy.py / audit.py / cleanup.py
-ledger_agent/cli/main.py · mcp/ · bridge/jsonrpc_stdio.py
-tests/
-  integration/          ← test_2024_cpa_parity, test_aggregation_no_silent_drop,
-                           test_classification_persisted, test_liability_recognition,
-                           parsers/test_position_completeness
-  unit/test_continuity.py
-  architecture/test_core_purity.py
-scripts/check_doc_redaction.py · regen_parity_corpus.py
-config/redaction_corpus.yaml
-docs/REQUIREMENTS.md · docs/developer-tasks.md
-private/institutions.example.py  (real tokens gitignored)
-statements/2026/                 ← 8 BANK_X4 PDFs (checking + credit card, Jan–May 2026)
-```
-
-There are no top-level `core/`, `accounting/`, `intelligence/`, `parsers/`, or `reports/` directories; everything is under `ledger_agent/core/` (`test_core_purity.py` asserts the top-level ones stay absent). Root `config.py` is a compatibility shim that re-exports `ledger_agent/core/config.py`. If any doc disagrees with disk, the on-disk view wins.
+Everything lives under `ledger_agent/` (`core/` = engine: `api.py`, `database.py`, `parsers/`, `accounting/`, `intelligence/`, `reports/`, `privacy.py`, `audit.py`; plus `cli/`, `mcp/`, `bridge/`). There are no top-level `core/`, `accounting/`, `intelligence/`, `parsers/` or `reports/` directories (`test_core_purity.py` asserts this). Root `config.py` is a shim re-exporting `ledger_agent/core/config.py`. Full layout: `STRUCTURE.md`. If any doc disagrees with disk, disk wins.
 
 ---
 
-## 5. Current state (2026-10-28)
+## 5. Current work
 
-| Ticket | Status | Key files |
-|---|---|---|
-| ARCH-25 PositionType + parsers | ✅ Done | `models.py`, `broker_y_brokerage.py`, `broker_z.py`, `test_position_completeness.py` |
-| ARCH-26 Coverage manifest | ✅ Done | `balance_sheet.py:138-173`, `renderer.py`, `test_aggregation_no_silent_drop.py` |
-| ARCH-27 Persist classification | ✅ Done | `classifier.py`, `database.py` (`update_coa_with_meta`), `test_classification_persisted.py` |
-| ARCH-28 Margin liability | ✅ Done | `balance_sheet.py:268-281`, `test_liability_recognition.py` |
-| ARCH-29 Partner withholding | ✅ Done | `accounting/withholding.py`, `api.py:289-291`, `test_withholding.py` |
-| ARCH-30 Multi-entity isolation | ✅ Done | `api.py:163-176`, `test_entity_isolation.py` |
-| ARCH-31 Prior period adjustments | ⛔ Superseded (R-02 / owner decision D4, 2026-11-30) | Breaks are reported only, never booked: `accounting/continuity.py` `find_continuity` / `list_discontinuities`, `test_continuity.py` |
-| ARCH-32 Cross-form parity / CPA parity | ✅ Done | `test_2024_cpa_parity.py`, `test_customer_summary_parity.py` |
-| W26 Test regression (coa_code) | ✅ Done | `test_liability_recognition.py` lines 122, 161 |
-| W27 Customer summary contract | ✅ Done | `docs/customer-summary-contract.md` (APPROVED); `core/api.py` `CustomerSummary` dataclass |
-| W28 CLI summary command | ✅ Done | `ledger_agent/cli/main.py` `cmd_summary()` — `ledger summary <year>` |
-| W29 Webapp result cards | ✅ Done | `webapp/src/main/resources/templates/results.html` — summary cards + collapsed raw JSON |
-| W30 MCP customer_summary tool | ✅ Done | `ledger_agent/mcp/tools.py` — 7th tool; `tests/unit/test_mcp_privacy_unit.py` updated |
-| bank_x4_checking "Customer Deposits" | ✅ Done | `bank_x4_checking.py` `_parse_customer_deposits()`; `test_bank_x4_2026.py` |
-| T4 Wash-sale confidence flag | ✅ Done | `core/api.py:792-809` (`_wash_csv_present` gates W16 flag) |
-| T5 Leap-day date parsing | ✅ Done | `parsers/base.py:78-83` (leap-day parsing in leap years) |
-| T6 Dynamic PTE next_due | ✅ Done | `accounting/tax_estimator.py`, `api.py:681-702` (`_compute_next_pte_due`) |
-| T7 / W31 External PTE payments | ✅ Done | `database.py` (`PTEPaymentRepo`), `api.py` (`record_pte_payment`), `test_tax_estimator.py` |
-| T8 Withholding ingestion hook | ✅ Done | `core/api.py:289-291` (`reclassify_partner_withholding` in import) |
-| T9 Customer summary bridge & parity | ✅ Done | `bridge/jsonrpc_stdio.py`, `tests/integration/test_customer_summary_parity.py` |
-| T11 Ruff modernization & debt resolution | ✅ Done | `pyproject.toml`, 0 errors across codebase via `ruff check .` |
-| T12 Documentation synchronization | ✅ Done | `AGENTS.md`, `STRUCTURE.md`, `docs/developer-tasks.md`, `docs/requirement-and-review-feedback.md` |
-| T13 "Not tax advice" disclaimer | ✅ Done | `core/config.py`, `api.py`, CLI, MCP, webapp, `renderer.py` |
-| T17 Orphan DB removal | ✅ Done | `data/db/ledger.db` safely removed; `financials.db` confirmed |
-| W15-COGS-LINE | ⚠️ xfail | 3 parity tests need COGS structural fix in `api.py` — owner spec required |
-| W16-WASH-SALE | ⚠️ xfail | `private/wash_sale_adjustments.csv` gitignored; xfail in CI — owner must supply CSV |
-| W17-DATA-REFRESH | ⚠️ skip | Missing 2024 `account_snapshots`; BANK_X2/X3 detection tokens unconfigured — owner must supply |
-| W15..W25 open-source prep | PENDING | See `docs/requirement-and-review-feedback.md` Phase 7 |
-| **GOAL-2026-11 product-goal sprint** | 🔵 ACTIVE | Cards: `docs/developer-tasks.md` (first section). Record: `docs/requirement-and-review-feedback.md` Phase 14. One card per agent; owner commits. |
+The sprint board is `docs/board.md` (read it on resume). Each card is in `docs/cards/<ID>.md`; finished cards are in `docs/cards/done/`. The orchestrator playbook is `docs/concertmaster.md`, and the owner commits. Older ticket history (ARCH-25…32, W15–W31, T4–T17) is in `docs/archive/agents-layout-and-tickets-2026-12-02.md`.
 
 ---
 
@@ -150,10 +95,9 @@ There are no top-level `core/`, `accounting/`, `intelligence/`, `parsers/`, or `
 | Need | File |
 |---|---|
 | **Docs hub (start here)** | `docs/README.md` (by role) |
-| Developer task cards & sprint board | `docs/developer-tasks.md` → "🎯 ACTIVE" section ("⏯ HANDOFF" = state, queue, brief template) |
+| Sprint board (read on resume) | `docs/board.md` · cards in `docs/cards/<ID>.md` |
 | Concertmaster / orchestrator playbook | `docs/concertmaster.md` |
-| Ticket status board | `docs/requirement-and-review-feedback.md` |
-| Consultant onboarding | `docs/REQUIREMENTS.md` |
+| Work record / card log (append-only; don't read on resume) | `docs/requirement-and-review-feedback.md` |
 | Customer output contract | `docs/customer-summary-contract.md` |
 | Pseudonym corpus | `config/redaction_corpus.yaml` |
 | Privacy/redaction policy | `docs/redaction-policy.md` |

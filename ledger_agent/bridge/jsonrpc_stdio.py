@@ -243,6 +243,11 @@ def _dispatch(msg: dict) -> None:
             _respond(msg_id, redacted)
 
         except Exception as exc:  # noqa: BLE001 — fail closed, never echo the error
+            from ledger_agent.core.api import INCOMPLETE_YEAR_MESSAGE
+            if isinstance(exc, ValueError) and str(exc) == INCOMPLETE_YEAR_MESSAGE:
+                # Q-05: the fixed completeness-gate message is safe to show (no values).
+                _error(msg_id, -32001, INCOMPLETE_YEAR_MESSAGE)
+                return
             _internal_error(msg_id, exc, where=f"tool:{method}")
         return
 

@@ -178,13 +178,15 @@ def test_reconcile_year_descriptions_redacted(bdb, capsys):
                                     "generate_balance_sheet", "generate_form_1065",
                                     "pte_estimate"])
 def test_other_methods_carry_no_names(bdb, capsys, method):
-    _line, resp = _bridge(capsys, method, {"fiscal_year": FY})
+    _line, resp = _bridge(capsys, method, {"fiscal_year": FY, "allow_partial": True}
+                          if method == "generate_form_1065" else {"fiscal_year": FY})
     assert _hits(_result(resp)) == []
 
 
 def test_k1_carries_no_names(bdb, capsys):
     _line, resp = _bridge(capsys, "generate_k1", {"fiscal_year": FY,
-                                                  "partner_id": "partner_1"})
+                                                  "partner_id": "partner_1",
+                                                  "allow_partial": True})
     assert _hits(_result(resp)) == []
 
 

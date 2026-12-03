@@ -80,7 +80,9 @@ def f1065():
 @pytest.fixture(scope="module")
 def f1065_2026():
     import ledger_agent.core.api as api
-    return api.generate_form_1065(2026)
+    # FY2026 is a partial year: these fixtures intentionally use provisional
+    # year-to-date figures (Q-05 completeness gate).
+    return api.generate_form_1065(2026, allow_partial=True)
 
 
 @pytest.fixture(scope="module")

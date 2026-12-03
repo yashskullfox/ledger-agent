@@ -363,7 +363,7 @@ def test_k1_allocation_pass(adb):
     from ledger_agent.core.accounting.self_audit import check_k1_allocation
 
     _year_with_income()
-    r = check_k1_allocation(FY, api.generate_form_1065(FY))
+    r = check_k1_allocation(FY, api.generate_form_1065(FY, allow_partial=True))
     assert r.status == "pass"
 
 
@@ -373,7 +373,7 @@ def test_k1_allocation_fail_when_percentages_do_not_sum_to_one(adb, monkeypatch)
 
     _year_with_income()
     monkeypatch.setenv("FI_PARTNER_1_PL", "0.60")
-    r = check_k1_allocation(FY, api.generate_form_1065(FY))
+    r = check_k1_allocation(FY, api.generate_form_1065(FY, allow_partial=True))
     assert r.status == "fail"
     assert r.details[0]["issue"] == "percentages_do_not_sum_to_100"
     assert any(d.get("line") == "ordinary_income_loss" for d in r.details)
@@ -384,7 +384,7 @@ def test_k1_allocation_fail_when_k1_lines_do_not_tie(adb):
     from ledger_agent.core.accounting.self_audit import check_k1_allocation
 
     _year_with_income()
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     f.interest_income += Decimal("5.00")
     r = check_k1_allocation(FY, f)
     assert r.status == "fail"

@@ -299,6 +299,7 @@ def classify_transaction(
         ai_result = backend.classify_transaction(
             description=_strip_rail_words(txn.description) if candidate else txn.description,
             amount=float(txn.amount),
+            context={"coa_entries": coa_entries},  # M-02: validate against the DB COA
         )
         if ai_result and ai_result.get("confidence", 0) >= LOCAL_CONFIDENCE_THRESHOLD:
             code = ai_result.get("coa_code", "")

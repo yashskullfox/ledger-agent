@@ -289,7 +289,7 @@ def check_k1_allocation(fiscal_year: int, f1065) -> CheckResult:
         status = "fail"
         details.append({"issue": "percentages_do_not_sum_to_100",
                         "profit_loss_pct_sum": str(pl_sum), "capital_pct_sum": str(cap_sum)})
-    k1s = [api.generate_k1(fiscal_year, pid) for pid in partners]
+    k1s = [api.generate_k1(fiscal_year, pid, allow_partial=True) for pid in partners]
     for line, total in (
         ("ordinary_income_loss", f1065.ordinary_business_income),
         ("net_stcg", f1065.net_short_term_capital_gain),
@@ -384,7 +384,7 @@ def run_self_audit(fiscal_year: int) -> AuditReport:
         return report
 
     txns = api._transactions_for_year(fiscal_year)
-    f1065 = api.generate_form_1065(fiscal_year)
+    f1065 = api.generate_form_1065(fiscal_year, allow_partial=True)
     last = api._best_snapshot_period(fiscal_year) or periods[-1]
     bs = BalanceSheetBuilder(entity.id, last, pl_periods=periods).build()
 

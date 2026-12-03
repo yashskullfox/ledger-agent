@@ -127,8 +127,8 @@ class TestScheduleK1CapitalVsProfitLossSplit:
         os.environ["FI_PARTNER_2_PL"] = "0.00"  # redaction: allow
 
         from ledger_agent.core.api import generate_k1
-        k1_p1 = generate_k1(2024, "partner_1")
-        k1_p2 = generate_k1(2024, "partner_2")
+        k1_p1 = generate_k1(2024, "partner_1", allow_partial=True)
+        k1_p2 = generate_k1(2024, "partner_2", allow_partial=True)
 
         # partner_1 gets 100% of income (profit_loss_pct=1.00)  # redaction: allow
         assert k1_p1.ordinary_income_loss > Decimal("0")
@@ -199,7 +199,7 @@ def test_unknown_partner_raises_fixed_message(db, pid):
     from ledger_agent.core.api import generate_k1
 
     with pytest.raises(ValueError) as ei:
-        generate_k1(2024, pid)
+        generate_k1(2024, pid, allow_partial=True)
     assert str(ei.value) == "Unknown partner_id"
 
 
@@ -248,8 +248,8 @@ def test_k1_sums_tie_exactly_to_1065(db, monkeypatch, pl1, pl2):
         ("4021", "0.05"), ("4031", "0.07"),
     ])
     _set_split(monkeypatch, "0.5", pl1, "0.5", pl2)
-    f = generate_form_1065(2024)
-    k1s = [generate_k1(2024, p) for p in ("partner_1", "partner_2")]
+    f = generate_form_1065(2024, allow_partial=True)
+    k1s = [generate_k1(2024, p, allow_partial=True) for p in ("partner_1", "partner_2")]
     totals = {
         "ordinary_income_loss": f.ordinary_business_income,
         "net_stcg": f.net_short_term_capital_gain,
@@ -280,7 +280,7 @@ def test_distributions_line_labelled_and_allocated(db, monkeypatch):
 
     _seed(db, [("4020", "5000.00"), ("3040", "-1000.01"), ("3040", "-0.01")])
     _set_split(monkeypatch, "0.6667", "0.5", "0.3333", "0.5")
-    k1_1, k1_2 = generate_k1(2024, "partner_1"), generate_k1(2024, "partner_2")
+    k1_1, k1_2 = generate_k1(2024, "partner_1", allow_partial=True), generate_k1(2024, "partner_2", allow_partial=True)
     assert k1_1.distributions_entity_total == Decimal("1000.02")
     assert k1_1.distributions_basis == "allocated_by_capital_pct"
     assert k1_1.distributions + k1_2.distributions == Decimal("1000.02")
@@ -294,6 +294,6 @@ def test_self_audit_k1_ties_exactly(db, monkeypatch):
 
     _seed(db, [("4020", "1000.01"), ("4021", "0.05"), ("5070", "-0.03")])
     _set_split(monkeypatch, "0.3333", "0.3333", "0.6667", "0.6667")
-    res = check_k1_allocation(2024, generate_form_1065(2024))
+    res = check_k1_allocation(2024, generate_form_1065(2024, allow_partial=True))
     assert res.status == "pass"
     assert res.details == []

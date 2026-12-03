@@ -337,3 +337,50 @@ class TestLocalBackend:
         )
         assert isinstance(explanation, str)
         assert len(explanation) > 0
+
+
+# ── M-02: remote results are validated against the DB COA ────────────────────
+
+class _CtxBackend:
+    backend_name = "fake"
+
+    def __init__(self, code):
+        self.code = code
+        self.context = None
+
+    def classify_transaction(self, description, amount, context=None):
+        from ledger_agent.core.intelligence.ai_backend._remote import validate_classification
+
+        self.context = context
+        return validate_classification(
+            {"coa_code": self.code, "coa_name": "X", "confidence": 0.99}, 0.9, context
+        )
+
+
+def _run_with_backend(backend, sample_txn, coa_entries, monkeypatch):
+    import ledger_agent.core.intelligence.ai_backend as ab
+    from ledger_agent.core.intelligence.classifier import classify_transaction
+
+    monkeypatch.setattr(ab, "get_backend", lambda *a, **k: backend)
+    return classify_transaction(sample_txn, coa_entries)
+
+
+def test_db_only_coa_code_accepted(sample_txn, coa_entries, monkeypatch):
+    from ledger_agent.core.models import COAEntry, COAType
+
+    sample_txn.description = "ZQXV UNIQUE VENDOR"
+    sample_txn.raw_description = sample_txn.description
+    extra = COAEntry(code="5987", name="Synthetic DB Only", coa_type=COAType.EXPENSE,
+                     parent_code="5000")
+    backend = _CtxBackend("5987")
+    txn = _run_with_backend(backend, sample_txn, [*coa_entries, extra], monkeypatch)
+    assert backend.context is not None
+    assert txn.coa_code == "5987"
+
+
+def test_code_absent_from_db_coa_rejected(sample_txn, coa_entries, monkeypatch):
+    sample_txn.description = "QWMP OTHER VENDOR"
+    sample_txn.raw_description = sample_txn.description
+    backend = _CtxBackend("5986")
+    txn = _run_with_backend(backend, sample_txn, coa_entries, monkeypatch)
+    assert txn.coa_code != "5986"

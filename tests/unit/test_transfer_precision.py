@@ -294,7 +294,7 @@ class TestClassifierCandidates:
         class _Fake:
             backend_name = "fake"
 
-            def classify_transaction(self, description, amount):
+            def classify_transaction(self, description, amount, context=None):
                 return {"coa_code": "9000", "coa_name": "Inter-Account Transfer",
                         "is_transfer": True, "confidence": 0.99}
 

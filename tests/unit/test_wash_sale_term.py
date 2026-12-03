@@ -130,7 +130,7 @@ def test_short_term_loss_washed_adjusts_stcg_only(ledger_db):
     assert disallowed_by_term(entity_id=ENTITY_ID, fiscal_year=FY) == (
         Decimal("120"), Decimal("0"),
     )
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_short_term_capital_gain == Decimal("0")   # -120 loss + 120 add-back
     assert f.net_long_term_capital_gain == Decimal("0")
 
@@ -151,7 +151,7 @@ def test_long_term_loss_washed_adjusts_ltcg_only(ledger_db):
     assert disallowed_by_term(entity_id=ENTITY_ID, fiscal_year=FY) == (
         Decimal("0"), Decimal("200"),
     )
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_long_term_capital_gain == Decimal("0")    # -200 loss + 200 add-back
     assert f.net_short_term_capital_gain == Decimal("50")  # untouched by the LT wash
 
@@ -170,7 +170,7 @@ def test_mixed_terms_each_go_to_their_own_line(ledger_db):
         Decimal("120"), Decimal("200"),
     )
     assert total_disallowed(entity_id=ENTITY_ID, fiscal_year=FY) == Decimal("320")
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_short_term_capital_gain == Decimal("0")
     assert f.net_long_term_capital_gain == Decimal("-30")
 
@@ -185,7 +185,7 @@ def test_term_unknown_loss_stays_short(ledger_db):
     assert disallowed_by_term(entity_id=ENTITY_ID, fiscal_year=FY) == (
         Decimal("80"), Decimal("0"),
     )
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_short_term_capital_gain == Decimal("0")
     assert f.net_long_term_capital_gain == Decimal("0")
 
@@ -232,7 +232,7 @@ def test_csv_without_term_column_is_all_short(ledger_db, tmp_path, monkeypatch):
     assert load_adjustments(p) == {"SECA": Decimal("40"), "SECB": Decimal("15.50")}
     assert disallowed_by_term(p) == (Decimal("55.50"), Decimal("0"))
     assert total_disallowed(p) == Decimal("55.50")
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_short_term_capital_gain == Decimal("55.50")
     assert f.net_long_term_capital_gain == Decimal("-200")
 
@@ -272,7 +272,7 @@ def test_csv_with_term_column_routes_per_row(ledger_db, tmp_path, monkeypatch):
     assert total_disallowed(p) == Decimal("83")
     assert reconcile_computed_vs_csv(ENTITY_ID, FY, p)["csv_total"] == "83"
 
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.net_short_term_capital_gain == Decimal("148")
     assert f.net_long_term_capital_gain == Decimal("35")
 

@@ -280,7 +280,7 @@ def test_capital_gains_count_when_ordinary_income_positive(pte_db):
     import ledger_agent.core.api as api
 
     _seed_full_year_with_schedule_k(pte_db)
-    f = api.generate_form_1065(FY)
+    f = api.generate_form_1065(FY, allow_partial=True)
     assert f.ordinary_business_income == Decimal("12000")  # sanity: K items not in ordinary
 
     est = api.pte_estimate(FY)
