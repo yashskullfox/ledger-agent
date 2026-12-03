@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import logging
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -1532,7 +1533,8 @@ def audit_year(fiscal_year: int) -> dict:
     """
     from ledger_agent.core.accounting.self_audit import run_self_audit
 
-    out = run_self_audit(fiscal_year).to_dict()
+    # Pass this module in, so self_audit never imports api (no import cycle).
+    out = run_self_audit(fiscal_year, sys.modules[__name__]).to_dict()
     out["disclaimer"] = NOT_TAX_ADVICE_DISCLAIMER
     return out
 

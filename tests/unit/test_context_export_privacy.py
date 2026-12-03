@@ -62,9 +62,7 @@ ACCOUNT_LABEL_RE = re.compile(r"^<INSTITUTION_\d+> – <ACCOUNT_\d+>$")
 
 @pytest.fixture(autouse=True)
 def _privacy_env(monkeypatch):
-    import adapters.context_builder as context_builder
-
-    monkeypatch.setattr(context_builder, "_now_iso", lambda: FROZEN_NOW)  # P-16
+    monkeypatch.setattr("adapters.context_builder._now_iso", lambda: FROZEN_NOW)  # P-16
     monkeypatch.setattr(_cfg, "AI_EGRESS_MODE", "redact")
     monkeypatch.setattr(_cfg, "PRIVACY_ENTITY_NAME", "")
     monkeypatch.delenv("FI_PRIVACY_ENTITY_NAME", raising=False)
@@ -209,10 +207,8 @@ def test_clock_digits_can_match_a_needle_without_a_leak(p06_db, monkeypatch):
 
     That is a needle hit on the timestamp, not a leaked identifier: the redactor and
     the audit rightly see no account reference.  Hence the frozen clock above."""
-    import adapters.context_builder as context_builder
-
     stamp = f"2026-11-28T10:20:30.0{MASK_LAST4}0+00:00"
-    monkeypatch.setattr(context_builder, "_now_iso", lambda: stamp)
+    monkeypatch.setattr("adapters.context_builder._now_iso", lambda: stamp)
     ctx = _build()  # the real audit passes
     found = _hits(_egress_text(ctx))
     assert found == ["masked_last4"]

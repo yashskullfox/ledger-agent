@@ -289,11 +289,12 @@ def test_distributions_line_labelled_and_allocated(db, monkeypatch):
 
 
 def test_self_audit_k1_ties_exactly(db, monkeypatch):
-    from ledger_agent.core.accounting.self_audit import check_k1_allocation
-    from ledger_agent.core.api import generate_form_1065
+    from ledger_agent.core import api
+    from ledger_agent.core.accounting.self_audit import check_k1_allocation, k1_inputs
 
     _seed(db, [("4020", "1000.01"), ("4021", "0.05"), ("5070", "-0.03")])
     _set_split(monkeypatch, "0.3333", "0.3333", "0.6667", "0.6667")
-    res = check_k1_allocation(2024, generate_form_1065(2024, allow_partial=True))
+    res = check_k1_allocation(api.generate_form_1065(2024, allow_partial=True),
+                              *k1_inputs(api, 2024))
     assert res.status == "pass"
     assert res.details == []

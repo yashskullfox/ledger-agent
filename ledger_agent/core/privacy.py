@@ -991,8 +991,11 @@ def _starts_upper(word: str) -> bool:
 
 # ── Vocabulary that is never redacted as a name ───────────────────────────────
 
-_vocab_cache: tuple[frozenset[str], frozenset[tuple[str, ...]], int] | None = None
-_vocab_building = False
+class _VocabState:
+    """Name-vocabulary cache.  Held as attributes (not rebound module globals)."""
+
+    cache: tuple[frozenset[str], frozenset[tuple[str, ...]], int] | None = None
+    building = False
 
 
 def _phrase_tokens(entry: str) -> tuple[str, ...]:
@@ -1039,9 +1042,8 @@ def _name_vocab() -> tuple[frozenset[str], frozenset[tuple[str, ...]], int]:
     imported by the modules it reads, so a failed import falls back to the
     static lists and is retried on the next call).
     """
-    global _vocab_cache, _vocab_building
-    if _vocab_cache is not None:
-        return _vocab_cache
+    if _VocabState.cache is not None:
+        return _VocabState.cache
     single: set[str] = set(_GENERIC_WORDS)
     single.update(w.casefold() for w in _SYSTEM_WORDS)
     for ctx in (*_PAYMENT_NOUNS, *_PAYEE_PREPOSITIONS, *_PAYEE_LABELS, *_WEAK_CONTEXTS):
@@ -1054,8 +1056,8 @@ def _name_vocab() -> tuple[frozenset[str], frozenset[tuple[str, ...]], int]:
         elif toks:
             phrases.add(toks)
     complete = False
-    if not _vocab_building:
-        _vocab_building = True
+    if not _VocabState.building:
+        _VocabState.building = True
         try:
             single |= _coa_vocabulary()
             single |= _local_vendor_vocabulary()
@@ -1065,10 +1067,10 @@ def _name_vocab() -> tuple[frozenset[str], frozenset[tuple[str, ...]], int]:
                 "name vocabulary: optional source unavailable (%s)", type(exc).__name__
             )
         finally:
-            _vocab_building = False
+            _VocabState.building = False
     result = (frozenset(single), frozenset(phrases), max((len(p) for p in phrases), default=1))
     if complete:
-        _vocab_cache = result
+        _VocabState.cache = result
     return result
 
 
@@ -1496,12 +1498,15 @@ _NO_SPACE_SCRIPTS = ("CJK", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYA
 
 _PARTNER_ENV_RE = re.compile(r"^FI_PARTNER_\d+_NAME$")
 
-# DB-sourced names, cached per (db path, file fingerprint).
-_db_names_key: tuple | None = None
-_db_names: tuple[str, ...] = ()
-# P-17: True while the last DB name read FAILED although the DB file exists.
-# A failure is never cached against the file fingerprint, so the next call retries.
-_db_names_unavailable: bool = False
+class _DbNames:
+    """DB-sourced names, cached per (db path, file fingerprint).  Held as attributes
+    (not rebound module globals)."""
+
+    key: tuple | None = None
+    names: tuple[str, ...] = ()
+    # P-17: True while the last DB name read FAILED although the DB file exists.
+    # A failure is never cached against the file fingerprint, so the next call retries.
+    unavailable: bool = False
 
 
 def _is_word_char(ch: str) -> bool:
@@ -1570,17 +1575,16 @@ def _load_db_entity_names() -> tuple[str, ...]:
     The cache key is the DB path plus its file fingerprint, so a change of
     FI_DB_PATH or a write to the DB invalidates it.
     """
-    global _db_names_key, _db_names, _db_names_unavailable
     path = _resolve_db_path_for_names()
     if path is None or not path.is_file():
-        _db_names_unavailable = False
+        _DbNames.unavailable = False
         return ()
     key = _db_fingerprint(path)
-    if _db_names_key == key and not _db_names_unavailable:
-        return _db_names
+    if _DbNames.key == key and not _DbNames.unavailable:
+        return _DbNames.names
     # Re-entrancy guard (logging -> redact -> DB read): while a read is in
     # progress, nested calls see the key as cached and return the empty list.
-    _db_names_key, _db_names, _db_names_unavailable = key, (), False
+    _DbNames.key, _DbNames.names, _DbNames.unavailable = key, (), False
     names: tuple[str, ...] = ()
     failed = False
     try:
@@ -1602,10 +1606,10 @@ def _load_db_entity_names() -> tuple[str, ...]:
             type(exc).__name__,
         )
         names = ()
-    _db_names = names
+    _DbNames.names = names
     if failed:
-        _db_names_key = None  # do not cache a failure: retry on the next call
-        _db_names_unavailable = True
+        _DbNames.key = None  # do not cache a failure: retry on the next call
+        _DbNames.unavailable = True
     return names
 
 
@@ -1618,7 +1622,7 @@ def _is_missing_entities_table(exc: BaseException) -> bool:
 def protected_names_unavailable() -> bool:
     """True if the DB exists but its entity-name list could not be read (P-17)."""
     _load_db_entity_names()
-    return _db_names_unavailable
+    return _DbNames.unavailable
 
 
 def _require_protected_names() -> None:
@@ -1631,8 +1635,7 @@ def _require_protected_names() -> None:
 
 def refresh_protected_names() -> None:
     """Drop cached protected names (call after entity changes or in tests)."""
-    global _db_names_key, _db_names, _db_names_unavailable
-    _db_names_key, _db_names, _db_names_unavailable = None, (), False
+    _DbNames.key, _DbNames.names, _DbNames.unavailable = None, (), False
     _compile_protected.cache_clear()
 
 
