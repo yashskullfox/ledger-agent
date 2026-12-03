@@ -29,7 +29,6 @@ Environment variables (read via config.py):
     FI_PARTNER_<n>_NAME    Partner names, token-replaced as <PERSON_nnn>
                            (entity names in the DB `entities` table are always
                            protected too — see "Protected names" below)
-    FI_PRIVACY_NER         spacy  (activates spaCy NER; optional dependency)
 
 Account numbers (P-05) — no account number, full, partial, masked or last-4,
 may leave the host:
@@ -1954,6 +1953,7 @@ def redact(
                 "FI_AI_EGRESS_MODE=passthrough requires "
                 "FI_AI_EGRESS_MODE_ACK=I_understand_the_risk to be set."
             )
+        _announce_passthrough_once()
         _log_egress_event(scope, 0, "passthrough")
         return text, {}
 
@@ -2070,6 +2070,31 @@ def redact(
 
     _log_egress_event(scope, len(deduped) + name_hits, "pass")
     return safe, mapping
+
+
+class _PassthroughState:
+    """P-08: once-per-process flag (class attribute, not a rebound module global)."""
+
+    announced: bool = False
+
+
+def _announce_passthrough_once() -> None:
+    """Log a WARNING and emit audit event privacy.passthrough_enabled, once per process.
+
+    Carries the mode name only.  A failing audit write never breaks the egress path.
+    """
+    if _PassthroughState.announced:
+        return
+    _PassthroughState.announced = True
+    _logging.getLogger("fi.privacy").warning(
+        "FI_AI_EGRESS_MODE=passthrough is active: outbound text is NOT redacted"
+    )
+    try:
+        from ledger_agent.core.audit import audit
+
+        audit("privacy.passthrough_enabled", mode="passthrough")
+    except Exception:  # noqa: BLE001 - audit must never break the egress path
+        _logging.getLogger("fi.privacy").debug("passthrough audit event not written")
 
 
 def _log_egress_event(scope: str, token_count: int, result: str) -> None:

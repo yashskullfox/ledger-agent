@@ -331,9 +331,13 @@ def test_import_reconciles_only_within_owning_entity(db, tmp_path, monkeypatch, 
 
     assert len(reconcile_spy) == 1
     call = reconcile_spy[0]
-    assert call["input"] == _ids_of(ENT_A)
+    # R-10: the core post-import hook reconciles the entity's CONFIRMED transfer legs
+    # (is_transfer), as Form A/MCP/bridge always did. The unconfirmed 900 wire is not a
+    # transfer leg; the self-audit still flags it (check_unclassified).
+    assert call["input"] == {"tx-a-out-500", "tx-a-in-500"}
+    assert "tx-a-out-900" not in call["input"] and "tx-b-in-900" not in call["input"]
     assert call["pairs"] == {("tx-a-out-500", "tx-a-in-500")}
-    assert call["unmatched"] == {"tx-a-out-900"}
+    assert call["unmatched"] == set()
     assert not any("tx-b" in tid for pair in call["pairs"] for tid in pair)
 
 
@@ -347,9 +351,10 @@ def test_import_into_entity_b_account_reconciles_b_only(db, tmp_path, monkeypatc
     commands.cmd_import(pdf)
 
     call = reconcile_spy[0]
-    assert call["input"] == _ids_of(ENT_B)
+    assert call["input"] == {"tx-b-out-700", "tx-b-in-700"}  # R-10: confirmed legs only
+    assert "tx-b-in-900" not in call["input"] and "tx-a-out-900" not in call["input"]
     assert call["pairs"] == {("tx-b-out-700", "tx-b-in-700")}
-    assert call["unmatched"] == {"tx-b-in-900"}
+    assert call["unmatched"] == set()
 
 
 # ── 4. Single-entity DB: behaviour unchanged ──────────────────────────────────
@@ -389,9 +394,10 @@ def test_single_entity_import_reconcile_unchanged(db, tmp_path, monkeypatch, pro
     assert "Select entity:" not in prompts.selects
     call = reconcile_spy[0]
     unscoped = {t.id for t in TransactionRepo.list_for_period(PERIOD)}  # pre-R-09 input
-    assert call["input"] == unscoped == _ids_of(ENT_A)
+    assert unscoped == _ids_of(ENT_A)
+    assert call["input"] == {"tx-a-out-500", "tx-a-in-500"}  # R-10: confirmed legs only
     assert call["pairs"] == {("tx-a-out-500", "tx-a-in-500")}
-    assert call["unmatched"] == {"tx-a-out-900"}
+    assert call["unmatched"] == set()
 
 
 # ── 5. R-03: post-import reconcile persists is_reconciled for matched legs only ─

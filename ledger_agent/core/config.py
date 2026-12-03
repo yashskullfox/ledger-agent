@@ -40,7 +40,6 @@ Environment variables (prefix: FI_):
   FI_AI_EGRESS_MODE         PII firewall: redact|strict|mock|passthrough (default redact)
   FI_AI_EGRESS_MODE_ACK     Required for passthrough: I_understand_the_risk
   FI_PRIVACY_ENTITY_NAME    Legal entity name to redact as <ENTITY_NAME> in AI payloads
-  FI_PRIVACY_NER            Enable spaCy NER: spacy (optional, default off)
 """
 from __future__ import annotations
 
@@ -257,9 +256,6 @@ AI_EGRESS_MODE_ACK = _env_str("FI_AI_EGRESS_MODE_ACK", "")
 # Set to your LLC / business name so it never leaves the machine in the clear.
 PRIVACY_ENTITY_NAME = _env_str("FI_PRIVACY_ENTITY_NAME", "")
 
-# Optional: set to 'spacy' to activate spaCy NER for higher-quality person detection.
-# Requires: pip install spacy && python -m spacy download en_core_web_sm
-PRIVACY_NER = _env_str("FI_PRIVACY_NER", "").lower()
 
 # ── Disclaimers ───────────────────────────────────────────────────────────────
 NOT_TAX_ADVICE_DISCLAIMER = (

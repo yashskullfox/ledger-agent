@@ -39,7 +39,6 @@ Copy `.env.example` → `.env` and fill in your values.
 | `FI_AI_EGRESS_MODE` | `redact` | No | PII egress mode: `redact`, `strict`, `mock`, `passthrough` |
 | `FI_AI_EGRESS_MODE_ACK` | _(none)_ | When mode=`passthrough` | Risk acknowledgement string |
 | `FI_PRIVACY_ENTITY_NAME` | _(none)_ | No | Legal entity name to redact in AI payloads |
-| `FI_PRIVACY_NER` | _(none)_ | No | NER backend: `spacy` (optional, requires spaCy install) |
 | `FI_MCP_HTTP_TOKEN` | _(none)_ | When `ledger-agent-mcp --transport http` | Bearer token for the MCP HTTP transport (P-03). Clients send `Authorization: Bearer <token>`; compared in constant time. The server refuses to start if unset or shorter than 32 characters. Generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `FI_MCP_ALLOW_PII` | `0` | No | Set to `1` to let MCP HTTP clients request unredacted responses with `_meta.allow_pii=true`. Without it the flag is ignored (logged, no values) and HTTP responses are always redacted. Does not affect the stdio transport |
 | `FI_MCP_HTTP_ALLOW_REMOTE` | `0` | No | Set to `1` to allow `--host` to be a non-loopback address (logged at WARNING). Without it the MCP HTTP server only binds to loopback (`127.0.0.1`, `::1`, `localhost`) |

@@ -31,17 +31,22 @@ DB = ROOT / "data" / "db" / "financials.db"
 WORK_RECORD = ROOT / "docs" / "requirement-and-review-feedback.md"
 
 
-def _run(cmd: list[str], cwd: Path = ROOT) -> tuple[int, str]:
+def _run(cmd: list[str], cwd: Path = ROOT) -> tuple[int, str, list[str]]:
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     out = (p.stdout + p.stderr).strip().splitlines()
-    return p.returncode, (out[-1] if out else "")
+    # Test IDs only (pytest -rf "FAILED path::name - ..."), never assertion text: a failing
+    # privacy test's message could quote the value it caught.
+    failed = [ln.split(" - ")[0] for ln in out if ln.startswith(("FAILED ", "ERROR "))]
+    return p.returncode, (out[-1] if out else ""), failed
 
 
 def _step(label: str, cmd: list[str], cwd: Path = ROOT) -> bool:
     t0 = time.monotonic()
-    rc, line = _run(cmd, cwd)
+    rc, line, failed = _run(cmd, cwd)
     print(f"{label:<13}{line}  [{time.monotonic() - t0:.0f}s]", flush=True)
+    for f in failed[:20]:
+        print(f"{'':<13}{f}", flush=True)
     return rc == 0
 
 
@@ -69,13 +74,13 @@ def main() -> int:
     fp_before = _fingerprint()
     print(f"{'fingerprint:':<13}{fp_before}  [{time.monotonic() - t0:.0f}s]", flush=True)
     ok &= _step("ruff:", [py, "-m", "ruff", "check", "."])
-    ok &= _step("pytest:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider"])
+    ok &= _step("pytest:", [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider"])
     if not a.quick:
-        ok &= _step("int+arch:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        ok &= _step("int+arch:", [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
                                   "tests/integration/", "tests/architecture/"])
     if a.py310:
         with tempfile.TemporaryDirectory() as d:
-            ok &= _step("py3.10:", [a.py310, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            ok &= _step("py3.10:", [a.py310, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
                                     str(ROOT / "tests"), f"--rootdir={ROOT}"], cwd=Path(d))
     fp_after = _fingerprint()
     same = fp_before == fp_after

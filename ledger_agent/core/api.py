@@ -5,7 +5,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -85,6 +85,10 @@ class Form1065:
     disclaimer: str = NOT_TAX_ADVICE_DISCLAIMER
     # Q-05: True when produced with allow_partial=True for a year that is not fully covered.
     provisional: bool = False
+    # C-06: lines 9-20 of page 1; sum(deduction_lines.values()) == total_deductions exactly.
+    deduction_lines: dict[str, Decimal] = field(default_factory=dict)
+    # Line 20 detail by COA code (codes with no dedicated 1065 line).
+    other_deductions_detail: dict[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass
@@ -260,6 +264,7 @@ def import_statements(
     pdf_files = sorted(folder.rglob("*.pdf"))
     # C-03: entities whose accounts received rows in this run (transfer-candidate pass).
     touched_entities: set[str] = set()
+    touched_years: dict[str, set[int]] = {}
     for pdf_path in pdf_files:
         try:
             raw_text = BaseStatementParser.extract_text(pdf_path)
@@ -306,6 +311,9 @@ def import_statements(
                 TransactionRepo.bulk_insert(stmt.transactions)
                 if acct.entity_id:
                     touched_entities.add(acct.entity_id)
+                    _yr = str(stmt.statement_period or "")[:4]
+                    if _yr.isdigit():
+                        touched_years.setdefault(acct.entity_id, set()).add(int(_yr))
 
                 # V9 fix: classify unclassified transactions and persist the
                 # coa_code back to the DB immediately.  classify_batch() calls
@@ -387,19 +395,142 @@ def import_statements(
             report.failed += 1
             report.failed_files.append(pdf_path.name)
 
-    # C-03: after every statement is in (both legs of a transfer may sit in different
-    # PDFs), confirm transfer candidates whose opposite leg is in another account of
-    # the same entity.  Import path only — never run from read / report paths.
-    for entity_id in sorted(touched_entities):
-        try:
-            n_confirmed = _confirm_transfer_candidates(entity_id)
-            if n_confirmed:
-                log.info("Confirmed %d internal transfer leg(s) by opposite-leg match",
-                         n_confirmed)
-        except Exception as xfer_exc:
-            log.warning("Transfer-candidate confirmation skipped: %s", xfer_exc)
+    # C-03 / Q-03 / R-10: every post-import step lives in post_import().
+    post_import(sorted(touched_entities), touched_years)
 
     return report
+
+
+def post_import(
+    entity_ids,
+    fiscal_years: dict[str, set[int]] | None = None,
+) -> dict[str, dict[str, int]]:
+    """R-10: the single post-import hook, shared by every import path.
+
+    Per entity, in order: confirm transfer candidates (C-03) -> link PTET payments
+    (Q-03) -> persist reconciliation (``is_reconciled``) for each affected fiscal
+    year, scoped to that entity.  Each step is isolated: a failure logs a WARNING with
+    the exception type name only and the next step still runs.  ``fiscal_years`` maps
+    entity id to years; when an entity has none, its years are read from its
+    transactions.  Import path only.  Returns per-entity counts for the caller to show.
+    """
+    out: dict[str, dict[str, int]] = {}
+    years_map = fiscal_years or {}
+    for entity_id in sorted(set(entity_ids)):
+        res = {"confirmed": 0, "linked": 0, "reconciled": 0, "unmatched": 0}
+        out[entity_id] = res
+        try:
+            res["confirmed"] = confirm_transfer_candidates(entity_id)
+            if res["confirmed"]:
+                log.info("Confirmed %d internal transfer leg(s) by opposite-leg match",
+                         res["confirmed"])
+        except Exception as xfer_exc:
+            log.warning("Transfer-candidate confirmation skipped: %s",
+                        type(xfer_exc).__name__)
+        try:
+            res["linked"] = link_statement_pte_payments(entity_id)
+        except Exception as pte_exc:
+            log.warning("PTET payment linking skipped: %s", type(pte_exc).__name__)
+        try:
+            years = set(years_map.get(entity_id) or ())
+            if not years:
+                years = _entity_fiscal_years(entity_id)
+            for year in sorted(years):
+                rep = reconcile_year(year, persist=True, entity_id=entity_id)
+                res["reconciled"] += rep.matched
+                res["unmatched"] += rep.unmatched
+        except Exception as rec_exc:
+            log.warning("Reconciliation persist skipped: %s", type(rec_exc).__name__)
+    return out
+
+
+def _entity_fiscal_years(entity_id: str) -> set[int]:
+    from ledger_agent.core.database import get_conn, init_db
+    init_db()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT substr(t.statement_period, 1, 4) FROM transactions t "
+            "JOIN accounts a ON a.id = t.account_id WHERE a.entity_id = ?",
+            (entity_id,),
+        ).fetchall()
+    return {int(r[0]) for r in rows if r[0] and str(r[0]).isdigit()}
+
+
+def _pte_quarter_for(paid: date) -> tuple[int, str]:
+    """Map a payment date to (fiscal_year, quarter) using the pte_estimate due dates."""
+    from ledger_agent.core.accounting.tax_estimator import get_quarterly_due_date
+
+    if paid <= get_quarterly_due_date("Q4", paid.year - 1):
+        return paid.year - 1, "Q4"
+    for q in ("Q1", "Q2", "Q3"):
+        if paid <= get_quarterly_due_date(q, paid.year):
+            return paid.year, q
+    return paid.year, "Q4"
+
+
+def link_statement_pte_payments(entity_id: str) -> int:
+    """Q-03: create one ``pte_payments`` row per entity-level PTET statement row.
+
+    Only rows coded 5045 and tagged ``ptet_payment`` count (partner estimates are
+    draws; ambiguous 9999 rows never qualify).  Idempotent: ``source`` is
+    ``statement:<txn_id>``.  A manual entry for the same entity + fiscal year +
+    quarter wins; the statement row is skipped with a value-free warning.
+    Returns the number of rows created.  Import path only.
+    """
+    import uuid as _uuid
+
+    from ledger_agent.core.accounting.withholding import PTET_CODE, PTET_TAG
+    from ledger_agent.core.database import AccountRepo, get_conn, init_db
+
+    init_db()
+    account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+    if not account_ids:
+        return 0
+    ph = ",".join("?" for _ in account_ids)
+    created = 0
+    skipped_manual: dict[str, int] = {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, date, amount FROM transactions WHERE account_id IN ({ph})"
+            " AND coa_code=? AND tags LIKE ? ORDER BY date, id",
+            [*account_ids, PTET_CODE, f'%"{PTET_TAG}"%'],
+        ).fetchall()
+        for r in rows:
+            amt = Decimal(str(r["amount"]))
+            if amt >= 0:
+                continue  # refunds / inflows are not payments
+            src = f"statement:{r['id']}"
+            if conn.execute(
+                "SELECT 1 FROM pte_payments WHERE source=?", (src,)
+            ).fetchone():
+                continue
+            paid = date.fromisoformat(str(r["date"])[:10])
+            fy, q = _pte_quarter_for(paid)
+            manual = conn.execute(
+                "SELECT 1 FROM pte_payments WHERE entity_id=? AND fiscal_year=? AND quarter=?"
+                " AND source NOT LIKE 'statement:%'",
+                (entity_id, fy, q),
+            ).fetchone()
+            if manual:
+                key = f"FY{fy} {q}"
+                skipped_manual[key] = skipped_manual.get(key, 0) + 1
+                continue
+            conn.execute(
+                "INSERT INTO pte_payments"
+                "(id,entity_id,fiscal_year,quarter,paid_on,amount,source,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    str(_uuid.uuid4()), entity_id, fy, q, str(r["date"])[:10],
+                    str((-amt).quantize(Decimal("0.01"))), src,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            created += 1
+    for key, n in skipped_manual.items():
+        log.warning(
+            "PTET statement payment skipped (%s): manual entry exists; %d row(s)", key, n
+        )
+    return created
 
 
 def confirm_transfer_candidates(entity_id: str) -> int:
@@ -652,11 +783,14 @@ def generate_form_1065(
     net_ltcg = pnl.ltcg
     if ws_short:
         net_stcg += ws_short
-        log.info("W16 wash-sale disallowance applied: +%s to net_stcg", ws_short)
+        log.info("W16 wash-sale disallowance applied to net_stcg")
     if ws_long:
         net_ltcg += ws_long
-        log.info("W16 wash-sale disallowance applied: +%s to net_ltcg", ws_long)
+        log.info("W16 wash-sale disallowance applied to net_ltcg")
 
+    from ledger_agent.core.accounting.pnl import deduction_lines
+
+    ded_lines, ded_other = deduction_lines(pnl.by_code)
     f = Form1065(
         fiscal_year=fiscal_year,
         entity_name=entity.name,
@@ -673,8 +807,11 @@ def generate_form_1065(
         gross_profit=gross_pft,
         investment_interest_expense=inv_interest,
         provisional=provisional,
+        deduction_lines=ded_lines,
+        other_deductions_detail=ded_other,
     )
-    log.info(
+    log.info("Form1065 %d computed", fiscal_year)
+    log.debug(
         "Form1065 %d: income=%s cogs=%s gross_pft=%s deductions=%s ordinary=%s stcg=%s ltcg=%s",
         fiscal_year, income, cogs, gross_pft, deductions, ordinary, net_stcg, net_ltcg,
     )
@@ -1047,9 +1184,20 @@ def pte_estimate(fiscal_year: int, basis: str = "auto") -> PTEEstimate:
     raw = estimator.estimate_entity_ptet(taxable_base, annualize_factor=annualize)
 
     recorded_rows = PTEPaymentRepo.list_for_year(entity.id, fiscal_year)
+
+    def _from_statement(row: dict) -> bool:
+        return str(row.get("source") or "").startswith("statement:")
+
+    # Q-03: a manual entry wins.  A quarter with any manual row ignores its
+    # statement-linked rows, whichever was recorded first, so nothing counts twice.
+    manual_quarters = {
+        str(r.get("quarter", "")).upper() for r in recorded_rows if not _from_statement(r)
+    }
     paid_by_quarter: dict[str, Decimal] = {}
     for r in recorded_rows:
         q = str(r.get("quarter", "")).upper()
+        if _from_statement(r) and q in manual_quarters:
+            continue
         paid_by_quarter[q] = paid_by_quarter.get(q, Decimal("0.00")) + Decimal(
             str(r.get("amount", "0"))
         )
@@ -1539,7 +1687,9 @@ def audit_year(fiscal_year: int) -> dict:
     return out
 
 
-def reconcile_year(fiscal_year: int, *, persist: bool = False) -> ReconcileReport:
+def reconcile_year(
+    fiscal_year: int, *, persist: bool = False, entity_id: str | None = None
+) -> ReconcileReport:
     """Pair the active entity's internal-transfer legs for ``fiscal_year`` (R-03).
 
     Only legs of the entity picked by ``_entity_and_periods`` are read (ARCH-30), and
@@ -1552,7 +1702,13 @@ def reconcile_year(fiscal_year: int, *, persist: bool = False) -> ReconcileRepor
     from ledger_agent.core.intelligence.reconciler import matched_leg_ids, reconcile
 
     init_db()
-    txns = _transactions_for_year(fiscal_year)
+    if entity_id is not None:
+        from ledger_agent.core.database import AccountRepo
+        ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+        periods = [f"{fiscal_year}-{m:02d}" for m in range(1, 13)]
+        txns = TransactionRepo.list_for_periods(periods, account_ids=ids) if ids else []
+    else:
+        txns = _transactions_for_year(fiscal_year)
     transfers = [t for t in txns if t.is_transfer]
 
     if not transfers:
