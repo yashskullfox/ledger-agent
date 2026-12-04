@@ -1764,24 +1764,18 @@ def _reclassify_in_place(
 
     from ledger_agent.core.database import (
         AccountRepo,
-        COARepo,
         TransactionRepo,
         get_conn,
         init_db,
     )
-    from ledger_agent.core.intelligence import owner_draws
     from ledger_agent.core.intelligence.classifier import (
-        _TAX_TAGS,
-        CLASSIFIER_VERSION,
         TRANSFER_CANDIDATE_TAG,
-        _persist_owner_draw_fields,
-        classify_transaction,
+        classify_batch,
     )
     from ledger_agent.core.intelligence.reconciler import reconcile
     from ledger_agent.core.models import TransactionType
 
     init_db()
-    coa = COARepo.list_all()
     marks = ",".join("?" for _ in _RECLASSIFY_EXCLUDED_TYPES)
     where = [f"t.transaction_type NOT IN ({marks})"]
     params: list = list(_RECLASSIFY_EXCLUDED_TYPES)
@@ -1815,8 +1809,8 @@ def _reclassify_in_place(
         paired, _ = reconcile(legs)
         confirmed |= {t.id for m in paired for t in (m.outgoing, m.incoming)}
 
-    derived = {owner_draws.OWNER_DRAW_CANDIDATE_TAG, *_TAX_TAGS}
     skipped_manual = kept_confirmed = 0
+    to_classify = []
     for txn, _ent, version in selected:
         if txn.coa_code and not version and not include_unversioned:
             skipped_manual += 1  # no classifier stamp: set by a person or the parser
@@ -1824,34 +1818,9 @@ def _reclassify_in_place(
         if txn.is_transfer and txn.id in confirmed:
             kept_confirmed += 1  # opposite leg exists: the flag stands
             continue
-        old_code, old_flag = txn.coa_code, txn.is_transfer
-        old_tags, old_type = list(txn.tags), txn.transaction_type
-        txn.coa_code, txn.coa_name, txn.is_transfer = "", "", False
-        txn.tags = [
-            t for t in txn.tags
-            if t not in derived and not t.startswith(owner_draws.PARTNER_TAG_PREFIX)
-        ]
-        txn = classify_transaction(txn, coa)  # the import-time classifier
-        rule = owner_draws.apply_owner_draw_rule(txn)
-        if not txn.coa_code:
-            continue
-        flag = False if rule == "draw" else bool(txn.is_transfer) or txn.coa_code == "9000"
-        if (txn.coa_code == old_code and flag == old_flag and txn.tags == old_tags
-                and txn.transaction_type == old_type):
-            continue
-        TransactionRepo.update_coa_with_meta(
-            txn.id, txn.coa_code, txn.coa_name, CLASSIFIER_VERSION, 0.0, is_transfer=flag,
-        )
-        if txn.tags != old_tags or txn.transaction_type != old_type:
-            _persist_owner_draw_fields(txn)
-        if audit_changes and txn.coa_code != old_code:
-            try:
-                from ledger_agent.core.audit import audit as _audit
-                _audit("classifier.reassigned", transaction_id=txn.id,
-                       prior_coa_code=old_code, coa_code=txn.coa_code,
-                       classifier_version=CLASSIFIER_VERSION, source="c20_reclassify")
-            except Exception as exc:
-                log.warning("reclassify audit skipped: %s", type(exc).__name__)
+        to_classify.append(txn)
+    classify_batch(to_classify, reset_transfer=True, audit=audit_changes,
+                   audit_source="c20_reclassify")
 
     # Transfer confirmation / PTET linking / reconciliation: the import-time hook.
     ents = sorted({e for _, e, _ in selected if e})

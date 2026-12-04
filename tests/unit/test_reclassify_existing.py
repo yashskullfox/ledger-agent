@@ -121,3 +121,38 @@ def test_script_prints_counts_only(seeded, capsys, tmp_path):
     out = capsys.readouterr().out
     assert "DRY RUN" in out and "Widget" not in out and "supplier" not in out
     assert "9000->" in out
+
+
+def test_classify_batch_default_path_matches_legacy_loop(db, monkeypatch):
+    """C-21: the default classify_batch behaviour equals the pre-C-21 persistence loop."""
+    from ledger_agent.core.database import COARepo
+    from ledger_agent.core.intelligence import classifier as cl
+
+    ent = Entity(name="ENTITY_A", entity_type="llc", state="XX")
+    EntityRepo.upsert(ent)
+    acct = Account(entity_id=ent.id, name="chk", institution="BANK_X",
+                   account_type=AccountType.CHECKING, account_number_masked="1111")
+    AccountRepo.upsert(acct)
+    descs = ["Widget supplier invoice", "Move funds", "Unknown thing", "Payroll run"]
+
+    def run(legacy: bool):
+        txs = [_tx(acct, d, "-10" if legacy else "-11", i + 1) for i, d in enumerate(descs)]
+        TransactionRepo.bulk_insert(txs)
+        if legacy:
+            coa = COARepo.list_all()
+            for t in txs:  # the original loop, inlined
+                t = cl.classify_transaction(t, coa, None)
+                rule = cl.owner_draws.apply_owner_draw_rule(t) if t.coa_code else None
+                if t.id and t.coa_code:
+                    flag = False if rule == "draw" else (True if t.is_transfer else None)
+                    TransactionRepo.update_coa_with_meta(
+                        t.id, t.coa_code, t.coa_name, cl.CLASSIFIER_VERSION, 0.0,
+                        is_transfer=flag)
+                    if rule or cl._TAX_TAGS.intersection(t.tags or []):
+                        cl._persist_owner_draw_fields(t)
+        else:
+            cl.classify_batch(txs)
+        out = [TransactionRepo.get_by_id(t.id) for t in txs]
+        return [(o.coa_code, o.is_transfer, tuple(o.tags), o.transaction_type) for o in out]
+
+    assert run(legacy=True) == run(legacy=False)
