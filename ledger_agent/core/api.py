@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import os
 import sys
@@ -1730,3 +1731,226 @@ def reconcile_year(
         total_transfers=total_xfer,
         issues=issues,
     )
+
+
+# ── C-20: re-apply current classification rules to already-imported rows ──────
+
+_RECLASSIFY_EXCLUDED_TYPES = ("buy", "sell", "prior_period_adjustment")
+
+
+def _sqlite_copy(src: Path, dest: Path) -> None:
+    """Consistent copy of a SQLite file; the source is opened read-only."""
+    import sqlite3
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    s = sqlite3.connect(f"file:{src.resolve()}?mode=ro", uri=True)
+    d = sqlite3.connect(str(dest))
+    try:
+        s.backup(d)
+    finally:
+        d.close()
+        s.close()
+
+
+def _reclassify_in_place(
+    entity_id: str | None,
+    fiscal_year: int | None,
+    include_unversioned: bool,
+    audit_changes: bool,
+) -> dict:
+    """Do the work against the DB selected by ``FI_DB_PATH`` (caller sets it)."""
+    from collections import Counter
+    from dataclasses import replace
+
+    from ledger_agent.core.database import (
+        AccountRepo,
+        COARepo,
+        TransactionRepo,
+        get_conn,
+        init_db,
+    )
+    from ledger_agent.core.intelligence import owner_draws
+    from ledger_agent.core.intelligence.classifier import (
+        _TAX_TAGS,
+        CLASSIFIER_VERSION,
+        TRANSFER_CANDIDATE_TAG,
+        _persist_owner_draw_fields,
+        classify_transaction,
+    )
+    from ledger_agent.core.intelligence.reconciler import reconcile
+    from ledger_agent.core.models import TransactionType
+
+    init_db()
+    coa = COARepo.list_all()
+    marks = ",".join("?" for _ in _RECLASSIFY_EXCLUDED_TYPES)
+    where = [f"t.transaction_type NOT IN ({marks})"]
+    params: list = list(_RECLASSIFY_EXCLUDED_TYPES)
+    if entity_id:
+        where.append("a.entity_id = ?")
+        params.append(entity_id)
+    if fiscal_year:
+        where.append("t.statement_period LIKE ?")
+        params.append(f"{int(fiscal_year)}%")
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT t.*, a.entity_id AS _entity FROM transactions t"
+            " JOIN accounts a ON a.id = t.account_id WHERE " + " AND ".join(where)
+            + " ORDER BY t.id",
+            params,
+        ).fetchall()
+    selected = [(TransactionRepo._row_to_model(r), r["_entity"], r["classifier_version"])
+                for r in rows]
+    before = {t.id: (t.coa_code, t.is_transfer, tuple(t.tags)) for t, _, _ in selected}
+
+    # Opposite-leg confirmation of the stored transfer flags, per entity (C-03 step 1).
+    confirmed: set[str] = set()
+    for ent in sorted({e for _, e, _ in selected if e}):
+        ids = [a.id for a in AccountRepo.list_for_entity(ent)]
+        legs = [
+            replace(t, transaction_type=(TransactionType.TRANSFER_OUT if t.amount < 0
+                                         else TransactionType.TRANSFER_IN))
+            for t in TransactionRepo.list_transfer_legs(ids, TRANSFER_CANDIDATE_TAG)
+            if t.is_transfer
+        ]
+        paired, _ = reconcile(legs)
+        confirmed |= {t.id for m in paired for t in (m.outgoing, m.incoming)}
+
+    derived = {owner_draws.OWNER_DRAW_CANDIDATE_TAG, *_TAX_TAGS}
+    skipped_manual = kept_confirmed = 0
+    for txn, _ent, version in selected:
+        if txn.coa_code and not version and not include_unversioned:
+            skipped_manual += 1  # no classifier stamp: set by a person or the parser
+            continue
+        if txn.is_transfer and txn.id in confirmed:
+            kept_confirmed += 1  # opposite leg exists: the flag stands
+            continue
+        old_code, old_flag = txn.coa_code, txn.is_transfer
+        old_tags, old_type = list(txn.tags), txn.transaction_type
+        txn.coa_code, txn.coa_name, txn.is_transfer = "", "", False
+        txn.tags = [
+            t for t in txn.tags
+            if t not in derived and not t.startswith(owner_draws.PARTNER_TAG_PREFIX)
+        ]
+        txn = classify_transaction(txn, coa)  # the import-time classifier
+        rule = owner_draws.apply_owner_draw_rule(txn)
+        if not txn.coa_code:
+            continue
+        flag = False if rule == "draw" else bool(txn.is_transfer) or txn.coa_code == "9000"
+        if (txn.coa_code == old_code and flag == old_flag and txn.tags == old_tags
+                and txn.transaction_type == old_type):
+            continue
+        TransactionRepo.update_coa_with_meta(
+            txn.id, txn.coa_code, txn.coa_name, CLASSIFIER_VERSION, 0.0, is_transfer=flag,
+        )
+        if txn.tags != old_tags or txn.transaction_type != old_type:
+            _persist_owner_draw_fields(txn)
+        if audit_changes and txn.coa_code != old_code:
+            try:
+                from ledger_agent.core.audit import audit as _audit
+                _audit("classifier.reassigned", transaction_id=txn.id,
+                       prior_coa_code=old_code, coa_code=txn.coa_code,
+                       classifier_version=CLASSIFIER_VERSION, source="c20_reclassify")
+            except Exception as exc:
+                log.warning("reclassify audit skipped: %s", type(exc).__name__)
+
+    # Transfer confirmation / PTET linking / reconciliation: the import-time hook.
+    ents = sorted({e for _, e, _ in selected if e})
+    years = {e: {int(fiscal_year)} for e in ents} if fiscal_year else None
+    post = post_import(ents, years) if ents else {}
+
+    with get_conn() as conn:
+        after = {
+            r["id"]: (r["coa_code"] or "", bool(r["is_transfer"]),
+                      tuple(json.loads(r["tags"] or "[]")))
+            for r in conn.execute("SELECT id, coa_code, is_transfer, tags FROM transactions")
+        }
+    pairs: Counter = Counter()
+    t2f = f2t = tags_changed = changed = 0
+    for tx_id, (c0, f0, g0) in before.items():
+        c1, f1, g1 = after.get(tx_id, (c0, f0, g0))
+        if (c1, f1, g1) == (c0, f0, g0):
+            continue
+        changed += 1
+        if c1 != c0:
+            pairs[f"{c0 or '-'}->{c1 or '-'}"] += 1
+        t2f += int(f0 and not f1)
+        f2t += int(f1 and not f0)
+        tags_changed += int(g1 != g0)
+    return {
+        "candidates": len(selected),
+        "skipped_manual": skipped_manual,
+        "kept_confirmed_transfer": kept_confirmed,
+        "changed": changed,
+        "code_changes": dict(sorted(pairs.items())),
+        "flag_true_to_false": t2f,
+        "flag_false_to_true": f2t,
+        "tags_changed": tags_changed,
+        "post_import": {k: sum(v.get(k, 0) for v in post.values())
+                        for k in ("confirmed", "linked", "reconciled", "unmatched")},
+    }
+
+
+def reclassify_existing(
+    entity_id: str | None = None,
+    fiscal_year: int | None = None,
+    apply: bool = False,
+    db_path: Path | None = None,
+    backup_dir: Path | None = None,
+    include_unversioned: bool = False,
+) -> dict:
+    """C-20: re-apply the current classification and transfer rules to stored rows.
+
+    Per row: ``classify_transaction`` (the import-time classifier) + the owner-draw
+    rule, persisted with ``TransactionRepo.update_coa_with_meta``; then ``post_import``
+    (transfer confirmation, PTET linking, reconciliation).  A stored ``is_transfer``
+    flag survives only when an opposite leg exists (kept untouched) or the current rules
+    re-derive it.  Rows with a code but no classifier stamp (set by a person or the
+    parser) are skipped and counted as manual, unless ``include_unversioned``.
+
+    Dry run (default) works on a throw-away copy of the DB, so the real file is only
+    read.  ``apply`` first copies the DB to ``backup_dir`` (default ``data/backups``).
+    The classifier memory is a temporary copy in both modes: this never teaches it.
+    Only the local rule backend runs (no network).  Returns counts only.
+    """
+    import shutil
+    import tempfile
+
+    from ledger_agent.core.config import DATA_DIR
+    from ledger_agent.core.database import _resolve_db_path
+    from ledger_agent.core.intelligence import ai_backend
+    from ledger_agent.core.intelligence import memory as mem_mod
+    from ledger_agent.core.intelligence.ai_backend.local_backend import LocalBackend
+
+    real = _resolve_db_path(db_path)
+    if not real.is_file():
+        raise FileNotFoundError("database file not found")
+    prev_env = os.environ.get("FI_DB_PATH")
+    prev_mem, prev_backend = mem_mod._memory, ai_backend._instance
+    backup: Path | None = None
+    with tempfile.TemporaryDirectory(prefix="c20_reclass_") as tmp:
+        try:
+            if apply:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                backup = (backup_dir or (DATA_DIR / "backups")) / f"{real.stem}-pre-c20-{stamp}.db"
+                _sqlite_copy(real, backup)
+                work = real
+            else:
+                work = Path(tmp) / "dryrun.db"
+                _sqlite_copy(real, work)
+            mem_file = Path(tmp) / "classification_memory.json"
+            if Path(mem_mod.MEMORY_FILE).is_file():
+                shutil.copy2(mem_mod.MEMORY_FILE, mem_file)
+            mem_mod._memory = mem_mod.ClassificationMemory(mem_file)
+            ai_backend._instance = LocalBackend()
+            os.environ["FI_DB_PATH"] = str(work)
+            result = _reclassify_in_place(entity_id, fiscal_year, include_unversioned, apply)
+        finally:
+            mem_mod._memory, ai_backend._instance = prev_mem, prev_backend
+            if prev_env is None:
+                os.environ.pop("FI_DB_PATH", None)
+            else:
+                os.environ["FI_DB_PATH"] = prev_env
+    result["applied"] = bool(apply)
+    result["backup_created"] = bool(backup and backup.is_file())
+    result["backup_path"] = str(backup) if backup else None
+    return result

@@ -2,6 +2,8 @@ name: Release — Four-Artifact Pipeline (ARCH-11/12)
 
 # ── Triggers ──────────────────────────────────────────────────────────────────
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   release:
@@ -16,7 +18,8 @@ on:
 # ── Concurrency — one active release per branch ───────────────────────────────
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer push to the same PR supersedes the old run; main/release runs always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 defaults:
@@ -24,7 +27,7 @@ defaults:
     shell: bash
 
 env:
-  PYTHON_VERSION: "3.11"
+  PYTHON_VERSION: "3.12"
   JDK_VERSION: "21"
   JDK_DISTRO: "temurin"
   MAVEN_OPTS: "-Xmx2g -XX:+TieredCompilation"
@@ -80,15 +83,8 @@ jobs:
             || pip install -r requirements.txt
           pip install -r requirements-dev.txt
 
-      - name: Smoke-test core import
-        run: |
-          python -c "
-          import ledger_agent.core.api as a
-          fns = ['import_statements','generate_balance_sheet','generate_form_1065',
-                 'generate_k1','pte_estimate','reconcile_year','build_customer_summary']
-          [getattr(a, f) for f in fns]
-          print('ARCH-01 PASS: all 7 API functions present')
-          "
+      - name: Smoke-test core API surface
+        run: python -m pytest tests/architecture/test_release_pipeline.py -q -k core_api
 
       - name: Run core purity test
         run: python -m pytest tests/architecture/test_core_purity.py -q
@@ -187,14 +183,10 @@ jobs:
           pip install -q -r requirements.txt
           pip install -q -r requirements-dev.txt
 
-      - name: Smoke-test MCP tools/list (13 privacy tests + tools count)
+      - name: Smoke-test MCP tools/list (privacy tests + tool set vs core API)
         run: |
           python -m pytest tests/unit/test_mcp_privacy_unit.py -q
-          python -c "
-          from ledger_agent.mcp.tools import TOOL_SCHEMAS
-          assert len(TOOL_SCHEMAS) == 7, f'Expected 7 tools, got {len(TOOL_SCHEMAS)}'
-          print('ARCH-06 PASS: 7 MCP tools registered')
-          "
+          python -m pytest tests/architecture/test_release_pipeline.py -q -k mcp
 
       - name: Package MCP artifact
         run: |
@@ -490,8 +482,9 @@ jobs:
             build-webapp-linux, build-webapp-macos, build-webapp-windows]
     runs-on: ubuntu-latest
     if: |
-      github.event_name != 'workflow_dispatch' ||
-      github.event.inputs.dry_run != 'true'
+      github.event_name == 'release' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run != 'true')
     permissions:
       contents: write
     env:
