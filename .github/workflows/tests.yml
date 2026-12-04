@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.12"]
     env:
       # Keep CI runs free of on-disk audit logs.
       FI_AUDIT_DISABLED: "1"

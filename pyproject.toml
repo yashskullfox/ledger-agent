@@ -7,7 +7,7 @@ name = "ledger-agent"
 version = "2.1.0"
 description = "Four-form financial intelligence platform — core library, CLI, MCP server, and Spring Boot webapp sharing one engine."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 keywords = ["finance", "accounting", "balance-sheet", "pdf-parser", "small-business"]
 classifiers = [
@@ -17,8 +17,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
 
@@ -128,7 +126,7 @@ known-first-party = ["ledger_agent"]
 "tests/*" = ["E402"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 ignore_missing_imports = true
 warn_return_any = true
 warn_unused_configs = true
