@@ -1,0 +1,123 @@
+"""C-20: reclassify_existing / scripts/reclassify_existing.py.  Synthetic data only."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import sys
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from ledger_agent.core import api
+from ledger_agent.core.database import (
+    AccountRepo,
+    EntityRepo,
+    TransactionRepo,
+)
+from ledger_agent.core.intelligence import memory as memory_mod
+from ledger_agent.core.models import (
+    Account,
+    AccountType,
+    Entity,
+    Transaction,
+    TransactionType,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def fresh_memory(tmp_path, monkeypatch):
+    mem = memory_mod.ClassificationMemory(tmp_path / "mem.json")
+    mem._rules = []
+    monkeypatch.setattr(memory_mod, "_memory", mem)
+
+
+def _tx(acct, desc, amt, day, **kw):
+    return Transaction(
+        account_id=acct.id, date=date(2025, 3, day), description=desc,
+        amount=Decimal(amt), transaction_type=TransactionType.DEBIT if Decimal(amt) < 0
+        else TransactionType.CREDIT, statement_period="2025-03", **kw,
+    )
+
+
+@pytest.fixture
+def seeded(db):
+    ent = Entity(name="ENTITY_A", entity_type="llc", state="XX")
+    EntityRepo.upsert(ent)
+    a1 = Account(entity_id=ent.id, name="chk", institution="BANK_X",
+                 account_type=AccountType.CHECKING, account_number_masked="1111")
+    a2 = Account(entity_id=ent.id, name="brk", institution="BROKER_Y",
+                 account_type=AccountType.CHECKING, account_number_masked="2222")
+    AccountRepo.upsert(a1)
+    AccountRepo.upsert(a2)
+    stale = _tx(a1, "Widget supplier invoice", "-50", 1, is_transfer=True,
+                coa_code="9000", coa_name="Inter-Account Transfer")
+    pair_a = _tx(a1, "Move funds", "-75", 2, is_transfer=True,
+                 coa_code="9000", coa_name="Inter-Account Transfer")
+    pair_b = _tx(a2, "Move funds", "75", 2, is_transfer=True,
+                 coa_code="9000", coa_name="Inter-Account Transfer")
+    manual = _tx(a1, "Widget supplier invoice", "-20", 3,
+                 coa_code="5100", coa_name="Hand coded")
+    TransactionRepo.bulk_insert([stale, pair_a, pair_b, manual])
+    # stale row was classified by an older classifier; the manual one has no stamp
+    for t in (stale, pair_a, pair_b):
+        TransactionRepo.update_coa_with_meta(t.id, t.coa_code, t.coa_name, "0.9", 0.0,
+                                             is_transfer=True)
+    return db, stale, pair_a, pair_b, manual
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _state(tx_id):
+    t = TransactionRepo.get_by_id(tx_id)
+    return t.coa_code, t.is_transfer
+
+
+def test_dry_run_writes_nothing_and_predicts(seeded, tmp_path):
+    db, stale, pair_a, pair_b, manual = seeded
+    before = _sha(db)
+    res = api.reclassify_existing(db_path=db, backup_dir=tmp_path / "bk")
+    assert _sha(db) == before
+    assert res["applied"] is False and not (tmp_path / "bk").exists()
+    assert res["skipped_manual"] == 1
+    assert res["kept_confirmed_transfer"] == 2
+    assert res["flag_true_to_false"] == 1 and res["changed"] == 1
+    assert _state(stale.id) == ("9000", True)
+
+
+def test_apply_changes_exactly_predicted_rows_and_backs_up(seeded, tmp_path):
+    db, stale, pair_a, pair_b, manual = seeded
+    res = api.reclassify_existing(db_path=db, apply=True, backup_dir=tmp_path / "bk")
+    assert res["backup_created"] and list((tmp_path / "bk").glob("*.db"))
+    assert res["changed"] == 1 and res["flag_true_to_false"] == 1
+    code, flag = _state(stale.id)
+    assert flag is False and code != "9000"
+    assert _state(pair_a.id) == ("9000", True) and _state(pair_b.id) == ("9000", True)
+    assert _state(manual.id) == ("5100", False)
+    again = api.reclassify_existing(db_path=db, backup_dir=tmp_path / "bk")
+    assert again["changed"] == 0
+
+
+def test_year_scope_and_env_restored(seeded, tmp_path, monkeypatch):
+    db = seeded[0]
+    import os
+    env = os.environ["FI_DB_PATH"]
+    res = api.reclassify_existing(fiscal_year=2031, db_path=db)
+    assert res["candidates"] == 0 and os.environ["FI_DB_PATH"] == env
+
+
+def test_script_prints_counts_only(seeded, capsys, tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "reclassify_existing", ROOT / "scripts" / "reclassify_existing.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["reclassify_existing"] = mod
+    spec.loader.exec_module(mod)
+    assert mod.main(["--db", str(seeded[0])]) == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "Widget" not in out and "supplier" not in out
+    assert "9000->" in out

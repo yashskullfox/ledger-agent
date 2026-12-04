@@ -10,7 +10,8 @@ Runs, with compact output (one line each):
 Usage:
   python scripts/verify.py                       # everything
   python scripts/verify.py --paths a.py b.md     # also scan these (e.g. new untracked files)
-  python scripts/verify.py --py310 /path/python  # also run the full suite under Python 3.10
+  python scripts/verify.py --py-min /path/python # also run the full suite under another (minimum) Python
+  python scripts/verify.py --release             # everything above + the release.yml smoke steps
   python scripts/verify.py --quick               # skip the integration/architecture run
 
 Never prints values: test tails, counts and hashes only.
@@ -19,11 +20,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,15 +64,56 @@ def _fingerprint() -> str:
     return hashlib.sha256(repr(rows).encode()).hexdigest()[:12]
 
 
+def _jdk_major() -> int | None:
+    try:
+        p = subprocess.run(["java", "-version"], capture_output=True, text=True)
+    except OSError:
+        return None
+    m = re.search(r'version "(\d+)', p.stdout + p.stderr)
+    return int(m.group(1)) if m else None
+
+
+def _release_checks(py: str) -> bool:
+    """Local mirror of the release.yml smoke steps; webapp skipped without JDK >= 21."""
+    ok = _step("mcp privacy:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                "tests/unit/test_mcp_privacy_unit.py"])
+    ok &= _step("release test:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                  "tests/architecture/test_release_pipeline.py",
+                                  "tests/architecture/test_core_purity.py"])
+    with tempfile.TemporaryDirectory() as d:
+        zp = Path(d) / "mcp-dryrun.zip"
+        try:
+            n = 0
+            with zipfile.ZipFile(zp, "w") as z:
+                for rel in ("ledger_agent/mcp", "ledger_agent/core", "ledger_agent/bridge",
+                            "packaging/mcp"):
+                    for f in sorted((ROOT / rel).rglob("*")):
+                        if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc":
+                            z.write(f, f.relative_to(ROOT).as_posix())
+                            n += 1
+            good = n > 0
+        except OSError:
+            good = False
+        print(f"{'mcp zip:':<13}{'dry-run packaged ' + str(n) + ' files' if good else 'FAILED'}")
+        ok &= good
+    jdk = _jdk_major()
+    if jdk is None or jdk < 21:
+        print(f"{'webapp:':<13}skipped (needs JDK 21)")
+    else:
+        ok &= _step("webapp:", ["./mvnw", "-q", "verify"], cwd=ROOT / "webapp")
+    return ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--paths", nargs="*", default=[])
-    ap.add_argument("--py310", default=None)
+    ap.add_argument("--py-min", default=None)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--release", action="store_true",
+                    help="also run the release.yml smoke steps (X-14) after the normal checks")
     a = ap.parse_args()
     py = sys.executable
     ok = True
-
     t0 = time.monotonic()
     fp_before = _fingerprint()
     print(f"{'fingerprint:':<13}{fp_before}  [{time.monotonic() - t0:.0f}s]", flush=True)
@@ -78,9 +122,9 @@ def main() -> int:
     if not a.quick:
         ok &= _step("int+arch:", [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
                                   "tests/integration/", "tests/architecture/"])
-    if a.py310:
+    if a.py_min:
         with tempfile.TemporaryDirectory() as d:
-            ok &= _step("py3.10:", [a.py310, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
+            ok &= _step("py-min:", [a.py_min, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
                                     str(ROOT / "tests"), f"--rootdir={ROOT}"], cwd=Path(d))
     fp_after = _fingerprint()
     same = fp_before == fp_after
@@ -99,6 +143,10 @@ def main() -> int:
                 extra.append(str(sec))
         if extra:
             ok &= _step("scan extra:", scan + ["--paths", *extra])
+    # X-14: --release adds what release.yml runs on every PR, so a local PASS means the
+    # PR checks (and therefore main) should pass too.
+    if a.release:
+        ok &= _release_checks(py)
     print("RESULT:      " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
