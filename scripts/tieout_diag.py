@@ -152,6 +152,7 @@ _SECTION_PATTERNS = (
     (r"^Other Withdrawals\s*$", r"^Total Other Withdrawals"),
     (r"^Other Deposits\s*$", r"^Total Other Deposits"),
     (r"^Customer Deposits\s*$", r"^Total Customer Deposits"),
+    (r"^Card Withdrawals\s*$", r"^Total Card Withdrawals"),
 )
 
 
@@ -233,7 +234,8 @@ def _section_detail(p, lines, year, period, patterns, tx_re, dep_re, date_re) ->
 
     fns = (lambda: p._parse_section(lines, year, period, is_debit=True),
            lambda: p._parse_section(lines, year, period, is_debit=False),
-           lambda: p._parse_customer_deposits(lines, year, period))
+           lambda: p._parse_customer_deposits(lines, year, period),
+           lambda: p._parse_section(lines, year, period, is_debit=True, card=True))
     out: list[dict] = []
     for n, ((start, end), fn) in enumerate(zip(patterns, fns)):
         d: dict = {"got": None, "total": None, "parsed": []}
@@ -241,7 +243,7 @@ def _section_detail(p, lines, year, period, patterns, tx_re, dep_re, date_re) ->
             d["got"] = sum((abs(t.amount) for t in fn()), Decimal("0"))
             sec = _slice_section(lines, start, end)
             join = getattr(p, "_join_wrapped", None)
-            if join and n < 2:
+            if join and n != 2:
                 sec = join(sec)
             rx = dep_re if n == 2 else tx_re
             for ln in sec:
@@ -294,7 +296,8 @@ def _analyse(parser_cls, lines: list[str], period: str,
 
     txns = (p._parse_section(lines, year, period, is_debit=False)
             + p._parse_customer_deposits(lines, year, period)
-            + p._parse_section(lines, year, period, is_debit=True))
+            + p._parse_section(lines, year, period, is_debit=True)
+            + p._parse_section(lines, year, period, is_debit=True, card=True))
     parsed = len(txns)
     reparse_tie = False
     try:

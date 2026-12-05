@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 logging.disable(logging.CRITICAL)
@@ -258,7 +259,6 @@ def _transfer_triage(api, fy: int) -> list[str]:
     (c) only outside the fiscal year (year-boundary pairing).  Prints counts, never values.
     """
     import sqlite3
-    from collections import Counter
     from datetime import date
     from decimal import Decimal
 
@@ -537,7 +537,6 @@ def _import_preview_lines(path: str) -> list[str]:
         found: dict = {}
 
         def _inspect(tmp_db, report):
-            import collections
 
             conn = _ro_connect(tmp_db)
             try:
@@ -545,8 +544,8 @@ def _import_preview_lines(path: str) -> list[str]:
             finally:
                 conn.close()
             found["report"] = (int(report.imported), int(report.skipped), int(report.failed))
-            names = collections.Counter(report.failed_files)
-            reasons: collections.Counter = collections.Counter()
+            names = Counter(report.failed_files)
+            reasons: Counter = Counter()
             for pdf in sorted(folder.rglob("*.pdf")):
                 if names.get(pdf.name, 0) > 0:
                     names[pdf.name] -= 1

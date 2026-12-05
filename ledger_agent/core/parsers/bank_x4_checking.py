@@ -89,7 +89,10 @@ class BankX4CheckingParser(BaseStatementParser):
             self._parse_section(lines, year, period, is_debit=False)
             + self._parse_customer_deposits(lines, year, period)
         )
-        debits = self._parse_section(lines, year, period, is_debit=True)
+        debits = (
+            self._parse_section(lines, year, period, is_debit=True)
+            + self._parse_section(lines, year, period, is_debit=True, card=True)
+        )
 
         snapshot = AccountSnapshot(
             account_id="",
@@ -210,8 +213,11 @@ class BankX4CheckingParser(BaseStatementParser):
         return out
 
     def _parse_section(self, lines: list[str], year: int, period: str,
-                       is_debit: bool) -> list[Transaction]:
-        if is_debit:
+                       is_debit: bool, card: bool = False) -> list[Transaction]:
+        if card:
+            start_pat = r"^Card Withdrawals\s*$"
+            end_pat = r"^Total Card Withdrawals"
+        elif is_debit:
             start_pat = r"^Other Withdrawals\s*$"
             end_pat = r"^Total Other Withdrawals"
         else:
