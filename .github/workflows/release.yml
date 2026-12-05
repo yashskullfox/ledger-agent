@@ -234,19 +234,19 @@ jobs:
         working-directory: webapp
         run: |
           # Update pom.xml version and set reproducible timestamp
-          mvn -q versions:set -DnewVersion="${{ env.VERSION }}" -DgenerateBackupPoms=false
-          mvn -q versions:commit
+          ./mvnw -q -B versions:set -DnewVersion="${{ env.VERSION }}" -DgenerateBackupPoms=false
+          ./mvnw -q -B versions:commit
           # Inject commit epoch into build.outputTimestamp
           EPOCH="${{ needs.compute-version.outputs.epoch }}"
           TS=$(date -u --date="@$EPOCH" "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
                || date -u -r "$EPOCH" "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
                || echo "2024-01-01T00:00:00Z")
-          mvn -q versions:set-property -Dproperty=project.build.outputTimestamp -DnewValue="$TS" \
+          ./mvnw -q -B versions:set-property -Dproperty=project.build.outputTimestamp -DnewValue="$TS" \
               -DgenerateBackupPoms=false 2>/dev/null || true
 
       - name: Build and test fat jar
         working-directory: webapp
-        run: mvn -q verify
+        run: ./mvnw -q -B verify
 
       - name: Rename artifact
         working-directory: webapp
@@ -290,12 +290,12 @@ jobs:
           EPOCH="${{ needs.compute-version.outputs.epoch }}"
           TS=$(date -u -r "$EPOCH" "+%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
                || python3 -c "import datetime,sys; print(datetime.datetime.utcfromtimestamp(int(sys.argv[1])).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$EPOCH")
-          mvn -q versions:set-property -Dproperty=project.build.outputTimestamp \
+          ./mvnw -q -B versions:set-property -Dproperty=project.build.outputTimestamp \
               -DnewValue="$TS" -DgenerateBackupPoms=false
 
       - name: Build and test fat jar
         working-directory: webapp
-        run: mvn -q verify
+        run: ./mvnw -q -B verify
 
       - name: Rename artifact
         working-directory: webapp
@@ -334,12 +334,12 @@ jobs:
         run: |
           $epoch = "${{ needs.compute-version.outputs.epoch }}"
           $ts = [System.DateTimeOffset]::FromUnixTimeSeconds([long]$epoch).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
-          mvn -q versions:set-property "-Dproperty=project.build.outputTimestamp" "-DnewValue=$ts" "-DgenerateBackupPoms=false"
+          ./mvnw.cmd -q -B versions:set-property "-Dproperty=project.build.outputTimestamp" "-DnewValue=$ts" "-DgenerateBackupPoms=false"
 
       - name: Build and test fat jar
         working-directory: webapp
         shell: cmd
-        run: mvn -q verify
+        run: mvnw.cmd -q -B verify
 
       - name: Rename artifact
         working-directory: webapp

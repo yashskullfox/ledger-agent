@@ -36,6 +36,11 @@ def format_report(res: dict) -> str:
         f"skipped (manual / unstamped): {res['skipped_manual']}",
         f"kept (transfer with opposite leg): {res['kept_confirmed_transfer']}",
     ]
+    lines.append("skipped split: not available (schema cannot tell person-coded from "
+                 "parser-coded rows)")
+    lines.append(f"kept (would demote to review): {res.get('kept_demote', 0)}")
+    for pair, n in res.get("kept_demote_pairs", {}).items():
+        lines.append(f"  kept-demote {pair}: {n}")
     for pair, n in res["code_changes"].items():
         lines.append(f"  {pair}: {n}")
     lines += [
@@ -45,6 +50,11 @@ def format_report(res: dict) -> str:
         "post_import: " + ", ".join(f"{k}={v}" for k, v in res["post_import"].items()),
         ("changed" if res["applied"] else "would change") + f": {res['changed']}",
     ]
+    aa = res.get("audit_after")
+    if aa:
+        lines.append(f"audit after: status={aa['status']} "
+                     f"transfer_matching={aa['transfer_matching']} "
+                     f"unmatched_legs={aa['unmatched_legs']}")
     if res["applied"]:
         lines.append(f"backup created: {res['backup_created']}")
     return "\n".join(lines)

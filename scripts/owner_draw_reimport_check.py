@@ -70,7 +70,8 @@ def count_transfers(db_path: Path) -> dict[str, int]:
     return out
 
 
-def run(statements: Path, out) -> int:
+def run(statements: Path, out, inspect=None) -> int:
+    """``inspect(tmp_db, report)``, when given, runs before the temp DB is deleted."""
     from ledger_agent.core import api
     from ledger_agent.core.database import _resolve_db_path, init_db
 
@@ -101,6 +102,8 @@ def run(statements: Path, out) -> int:
             init_db()
             report = api.import_statements(statements)
             counts = count_transfers(tmp_db)
+            if inspect is not None:
+                inspect(tmp_db, report)
         finally:
             mem_mod._memory = prev_mem
             if prev_env is None:
