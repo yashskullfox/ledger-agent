@@ -43,6 +43,7 @@ Copy `.env.example` → `.env` and fill in your values.
 | `FI_MCP_ALLOW_PII` | `0` | No | Set to `1` to let MCP HTTP clients request unredacted responses with `_meta.allow_pii=true`. Without it the flag is ignored (logged, no values) and HTTP responses are always redacted. Does not affect the stdio transport |
 | `FI_MCP_HTTP_ALLOW_REMOTE` | `0` | No | Set to `1` to allow `--host` to be a non-loopback address (logged at WARNING). Without it the MCP HTTP server only binds to loopback (`127.0.0.1`, `::1`, `localhost`) |
 | `FI_AUDIT_DIR` | `data/audit/` | No | Override audit log directory |
+| `FI_JDK21_HOME` | (auto-detect) | No | `scripts/verify.py --release` only: JDK 21 home for the webapp step; falls back to `JAVA_HOME`, `java_home -v 21`, then `java` on PATH |
 | `FI_AUDIT_RETENTION_DAYS` | `7` | No | Days to retain audit log files |
 | `FI_AUDIT_DISABLED` | `0` | No | Set to `1` to disable audit logging (not recommended) |
 | `FI_PARTNER_1_NAME` | `Partner A` | No | Display name for partner_1 |

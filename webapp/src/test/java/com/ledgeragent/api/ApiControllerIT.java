@@ -56,12 +56,14 @@ class ApiControllerIT {
     // ── GET /api/v1/reports ───────────────────────────────────────────────────
 
     @Test
-    @DisplayName("GET /api/v1/reports returns all 8 wire names")
+    @DisplayName("GET /api/v1/reports returns all wire names")
     void getReports() throws Exception {
         mvc.perform(get("/api/v1/reports"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(8))
-                .andExpect(jsonPath("$[0]").value("balance_sheet"));
+                .andExpect(jsonPath("$.length()").value(ReportType.allWireNames().size()))
+                .andExpect(jsonPath("$").value(ReportType.allWireNames()))
+                .andExpect(jsonPath("$[0]").value("balance_sheet"))
+                .andExpect(jsonPath("$[?(@ == 'audit_year')]").isNotEmpty());
     }
 
     // ── GET /api/v1/healthz ───────────────────────────────────────────────────

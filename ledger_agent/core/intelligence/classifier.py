@@ -371,7 +371,18 @@ def classify_batch(
         transactions: list[Transaction],
         prompt_fn: Callable | None = None,
         confidence: float = 0.0,
+        reset_transfer: bool = False,
+        audit: bool = True,
+        audit_source: str | None = None,
 ) -> tuple[list[Transaction], int, int]:
+    """Classify and persist ``transactions``.
+
+    ``reset_transfer=True`` is the re-classification mode (C-20/C-21): each
+    transaction's code, transfer flag and derived tags are cleared first, the flag
+    is written exactly (it may go True -> False), unchanged rows are not written,
+    and only ``classifier.reassigned`` is audited (for changed codes, honouring
+    ``audit``/``audit_source``).  The default leaves import behaviour untouched.
+    """
     try:
         from ledger_agent.core.audit import audit as _audit
     except Exception:
@@ -380,8 +391,17 @@ def classify_batch(
     coa_entries = COARepo.list_all()
     auto = prompted = 0
 
+    derived = {owner_draws.OWNER_DRAW_CANDIDATE_TAG, *_TAX_TAGS}
     for txn in transactions:
         prior_code = txn.coa_code or ""
+        if reset_transfer:
+            old_flag, old_tags = txn.is_transfer, list(txn.tags)
+            old_type = txn.transaction_type
+            txn.coa_code, txn.coa_name, txn.is_transfer = "", "", False
+            txn.tags = [
+                t for t in txn.tags
+                if t not in derived and not t.startswith(owner_draws.PARTNER_TAG_PREFIX)
+            ]
         txn = classify_transaction(txn, coa_entries, prompt_fn)
         new_code = txn.coa_code or ""
         # C-04 / D2: tag outgoing transfers to unlisted outside accounts
@@ -394,6 +414,31 @@ def classify_batch(
                     prompted += 1
                 else:
                     auto += 1
+
+        if reset_transfer:
+            if not (txn.id and new_code):
+                continue
+            flag = False if owner_rule == "draw" else (
+                bool(txn.is_transfer) or txn.coa_code == "9000")
+            if (new_code == prior_code and flag == old_flag and txn.tags == old_tags
+                    and txn.transaction_type == old_type):
+                continue
+            TransactionRepo.update_coa_with_meta(
+                txn.id, txn.coa_code, txn.coa_name, CLASSIFIER_VERSION, confidence,
+                is_transfer=flag,
+            )
+            if txn.tags != old_tags or txn.transaction_type != old_type:
+                _persist_owner_draw_fields(txn)
+            if audit and new_code != prior_code:
+                try:
+                    from ledger_agent.core.audit import audit as _aud
+                    _aud("classifier.reassigned", transaction_id=txn.id,
+                         prior_coa_code=prior_code, coa_code=new_code,
+                         classifier_version=CLASSIFIER_VERSION,
+                         **({"source": audit_source} if audit_source else {}))
+                except Exception as exc:
+                    log.warning("reclassify audit skipped: %s", type(exc).__name__)
+            continue
 
         # R-65 / ARCH-27: persist with classifier metadata
         if txn.id and new_code:

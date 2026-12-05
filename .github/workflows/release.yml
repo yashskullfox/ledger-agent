@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run (build & test, skip GitHub Release publish)"
+        description: "Dry run (build & test, skip GitHub Release publish). Publishing also requires the main branch."
         required: false
-        default: "false"
+        default: "true"
 
 # ── Concurrency — one active release per branch ───────────────────────────────
 concurrency:
@@ -484,7 +484,8 @@ jobs:
     if: |
       github.event_name == 'release' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run != 'true')
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       github.event.inputs.dry_run != 'true')
     permissions:
       contents: write
     env:
