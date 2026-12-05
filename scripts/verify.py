@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -215,7 +216,41 @@ def _clean_tree_checks(d: Path, jdk: tuple[bool, str | None]) -> bool:
         print(f"{'':<13}{f}", flush=True)
     if bridge_ran:
         print(f"{'':<13}PythonBridgeIT RAN in the clean tree (it must skip there)", flush=True)
-    return ok and rc == 0 and not bridge_ran
+    ok = ok and rc == 0 and not bridge_ran
+    return _jar_repro(wd, menv) and ok
+
+
+def _jar_repro(wd: Path, menv: dict[str, str]) -> bool:
+    """Build the fat jar twice at HEAD's commit time (what repro-check.yml does) and compare."""
+    p = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    try:
+        ts = datetime.fromtimestamp(int(p.stdout.strip()), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        print(f"{'jar repro:':<13}NOT RUN (no HEAD commit time)", flush=True)
+        return False
+    t0 = time.monotonic()
+    pkg = ["./mvnw", "-q", "-B", "package", "-DskipITs", f"-Dproject.build.outputTimestamp={ts}"]
+    jars: list[dict[str, str]] = []
+    for i in range(2):
+        if i:
+            _run(["./mvnw", "-q", "-B", "clean"], wd, menv)
+        rc, _, _ = _run(pkg, wd, menv)       # Maven output is never printed
+        found = sorted((wd / "target").glob("ledger-agent-webapp-*.jar"))
+        if rc or len(found) != 1:
+            print(f"{'jar repro:':<13}FAILED (build {i + 1} exit {rc})", flush=True)
+            return False
+        with zipfile.ZipFile(found[0]) as z:
+            jars.append({n.filename: f"{n.CRC}:{n.date_time}" for n in z.infolist()}
+                        | {"": hashlib.sha256(found[0].read_bytes()).hexdigest()})
+    if jars[0].pop("") == jars[1].pop(""):
+        print(f"{'jar repro:':<13}identical  [{time.monotonic() - t0:.0f}s]", flush=True)
+        return True
+    n = len({k for k in jars[0].keys() | jars[1].keys() if jars[0].get(k) != jars[1].get(k)})
+    print(f"{'jar repro:':<13}DIFFERENT ({n} entries differ)  [{time.monotonic() - t0:.0f}s]",
+          flush=True)
+    return False
 
 
 def _release_checks(py: str) -> bool:

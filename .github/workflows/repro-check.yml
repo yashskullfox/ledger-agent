@@ -138,26 +138,32 @@ jobs:
       - name: Build fat jar (pass 1)
         working-directory: webapp
         run: |
-          mvn -q package -DskipITs \
+          ./mvnw -q -B package -DskipITs \
             -Dproject.build.outputTimestamp="${{ steps.epoch.outputs.ts }}"
 
       - name: Hash jar (pass 1)
-        run: sha256sum webapp/target/*.jar | tee jar-pass1.sha256
+        run: |
+          mkdir -p jar-pass1
+          cp webapp/target/ledger-agent-webapp-*.jar jar-pass1/app.jar
+          sha256sum jar-pass1/app.jar | tee jar-pass1.sha256
 
       # Clean Maven's incremental state, rebuild with identical inputs
       - name: Clean Maven target (keep source)
         working-directory: webapp
-        run: mvn -q clean
+        run: ./mvnw -q -B clean
 
       # Build #2 — identical invocation; produces bit-identical jar when inputs match.
       - name: Build fat jar (pass 2)
         working-directory: webapp
         run: |
-          mvn -q package -DskipITs \
+          ./mvnw -q -B package -DskipITs \
             -Dproject.build.outputTimestamp="${{ steps.epoch.outputs.ts }}"
 
       - name: Hash jar (pass 2)
-        run: sha256sum webapp/target/*.jar | tee jar-pass2.sha256
+        run: |
+          mkdir -p jar-pass2
+          cp webapp/target/ledger-agent-webapp-*.jar jar-pass2/app.jar
+          sha256sum jar-pass2/app.jar | tee jar-pass2.sha256
 
       - name: Compare checksums (fat jar)
         run: |
@@ -168,9 +174,25 @@ jobs:
           if [ "$H1" != "$H2" ]; then
             echo "::error::Spring Boot fat jar is NOT reproducible (checksums differ)"
             echo "Tip: ensure <project.build.outputTimestamp> is set in pom.xml."
+            # List differing entries as (date, time, CRC, name): first 50 names plus a count.
+            unzip -lv jar-pass1/app.jar | awk '$7 ~ /^[0-9a-f]{8}$/ {print $5, $6, $7, $8}' | sort > jar-pass1.entries || true
+            unzip -lv jar-pass2/app.jar | awk '$7 ~ /^[0-9a-f]{8}$/ {print $5, $6, $7, $8}' | sort > jar-pass2.entries || true
+            diff jar-pass1.entries jar-pass2.entries | grep '^[<>]' | awk '{print $1, $5}' | sort -u > jar-diff.txt || true
+            echo "Differing entry lines: $(wc -l < jar-diff.txt)"
+            head -n 50 jar-diff.txt
+            echo "Entry counts: pass1=$(wc -l < jar-pass1.entries) pass2=$(wc -l < jar-pass2.entries)"
             exit 1
           fi
           echo "✅ Spring Boot fat jar is reproducible: $H1"
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: repro-java-jars
+          path: |
+            jar-pass1/app.jar
+            jar-pass2/app.jar
+          retention-days: 7
 
   # ╔════════════════════════════════════════════════════════════════════════════
   # ║  JOB 3 — Parity smoke (no DB required — tests skip if DB absent)

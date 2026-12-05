@@ -1736,6 +1736,7 @@ def reconcile_year(
 # ── C-20: re-apply current classification rules to already-imported rows ──────
 
 _RECLASSIFY_EXCLUDED_TYPES = ("buy", "sell", "prior_period_adjustment")
+_REVIEW_CODES = ("9000", "9999")  # C-22: review/suspense codes; reclassify never moves to them
 
 
 def _sqlite_copy(src: Path, dest: Path) -> None:
@@ -1819,8 +1820,37 @@ def _reclassify_in_place(
             kept_confirmed += 1  # opposite leg exists: the flag stands
             continue
         to_classify.append(txn)
+    snap_cols = ("coa_code", "coa_name", "classifier_version", "confidence",
+                 "classification_lock_at", "is_transfer", "tags")
+    snapshot: dict = {}
+    if to_classify:
+        with get_conn() as conn:
+            for t in to_classify:
+                snapshot[t.id] = tuple(conn.execute(
+                    f"SELECT {', '.join(snap_cols)} FROM transactions WHERE id=?", (t.id,)
+                ).fetchone())
     classify_batch(to_classify, reset_transfer=True, audit=audit_changes,
                    audit_source="c20_reclassify")
+
+    # C-22: never demote.  A new review/suspense code (9999, or 9000 over a specific
+    # code) loses information, so that row is restored exactly as it was.
+    kept_demote = 0
+    demote_pairs: Counter = Counter()
+    if snapshot:
+        with get_conn() as conn:
+            for tx_id, old in snapshot.items():
+                new_code = conn.execute(
+                    "SELECT coa_code FROM transactions WHERE id=?", (tx_id,)
+                ).fetchone()[0] or ""
+                old_code = old[0] or ""
+                if (old_code and new_code != old_code
+                        and (new_code == "9999"
+                             or (new_code == "9000" and old_code not in _REVIEW_CODES))):
+                    conn.execute(
+                        f"UPDATE transactions SET {', '.join(c + '=?' for c in snap_cols)}"
+                        " WHERE id=?", (*old, tx_id))
+                    kept_demote += 1
+                    demote_pairs[f"{old_code}->{new_code}"] += 1
 
     # Transfer confirmation / PTET linking / reconciliation: the import-time hook.
     ents = sorted({e for _, e, _ in selected if e})
@@ -1845,8 +1875,24 @@ def _reclassify_in_place(
         t2f += int(f0 and not f1)
         f2t += int(f1 and not f0)
         tags_changed += int(g1 != g0)
+    audit_after = None
+    if not audit_changes and fiscal_year:
+        try:
+            aud = audit_year(int(fiscal_year))
+            tm = next((c for c in aud["checks"] if c["name"] == "transfer_matching"), None)
+            audit_after = {
+                "status": str(aud["status"]),
+                "transfer_matching": str(tm["status"]) if tm else "absent",
+                "unmatched_legs": sum(
+                    1 for d in (tm["details"] if tm else []) if d.get("kind") == "unmatched"),
+            }
+        except Exception:  # noqa: BLE001 - the audit line is informational
+            audit_after = None
     return {
         "candidates": len(selected),
+        "kept_demote": kept_demote,
+        "kept_demote_pairs": dict(sorted(demote_pairs.items())),
+        "audit_after": audit_after,
         "skipped_manual": skipped_manual,
         "kept_confirmed_transfer": kept_confirmed,
         "changed": changed,
@@ -1875,6 +1921,9 @@ def reclassify_existing(
     flag survives only when an opposite leg exists (kept untouched) or the current rules
     re-derive it.  Rows with a code but no classifier stamp (set by a person or the
     parser) are skipped and counted as manual, unless ``include_unversioned``.
+    C-22: a change that would demote a specific code to review/suspense (9999, or 9000)
+    is not applied (counted as ``kept_demote``).  The schema cannot tell person-coded
+    rows from parser-coded ones (neither writes a stamp or lock), so there is no split.
 
     Dry run (default) works on a throw-away copy of the DB, so the real file is only
     read.  ``apply`` first copies the DB to ``backup_dir`` (default ``data/backups``).

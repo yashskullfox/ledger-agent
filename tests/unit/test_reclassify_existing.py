@@ -53,7 +53,7 @@ def seeded(db):
                  account_type=AccountType.CHECKING, account_number_masked="2222")
     AccountRepo.upsert(a1)
     AccountRepo.upsert(a2)
-    stale = _tx(a1, "Widget supplier invoice", "-50", 1, is_transfer=True,
+    stale = _tx(a1, "Adobe subscription", "-50", 1, is_transfer=True,
                 coa_code="9000", coa_name="Inter-Account Transfer")
     pair_a = _tx(a1, "Move funds", "-75", 2, is_transfer=True,
                  coa_code="9000", coa_name="Inter-Account Transfer")
@@ -156,3 +156,59 @@ def test_classify_batch_default_path_matches_legacy_loop(db, monkeypatch):
         return [(o.coa_code, o.is_transfer, tuple(o.tags), o.transaction_type) for o in out]
 
     assert run(legacy=True) == run(legacy=False)
+
+
+def _seed_one(db, desc, code, name, version="0.9"):
+    ent = Entity(name="ENTITY_A", entity_type="llc", state="XX")
+    EntityRepo.upsert(ent)
+    a1 = Account(entity_id=ent.id, name="chk", institution="BANK_X",
+                 account_type=AccountType.CHECKING, account_number_masked="1111")
+    AccountRepo.upsert(a1)
+    t = _tx(a1, desc, "-30", 4, coa_code=code, coa_name=name)
+    TransactionRepo.bulk_insert([t])
+    if version:
+        TransactionRepo.update_coa_with_meta(t.id, code, name, version, 0.0)
+    return t
+
+
+def test_never_demote_to_review_is_kept_and_counted(db, tmp_path):
+    t = _seed_one(db, "zzqx unrecognisable payee 8841", "5040", "Tax payment")
+    res = api.reclassify_existing(db_path=db, apply=True, backup_dir=tmp_path / "bk")
+    assert res["kept_demote"] == 1 and res["kept_demote_pairs"] == {"5040->9999": 1}
+    assert res["changed"] == 0
+    assert _state(t.id)[0] == "5040"
+    rec = _load_script()
+    assert "kept (would demote to review): 1" in rec.format_report(res)
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location(
+        "reclassify_existing", ROOT / "scripts" / "reclassify_existing.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_report_says_manual_split_unavailable_and_audit_line_in_dry_run(db, tmp_path):
+    _seed_one(db, "zzqx unrecognisable payee 8841", "5040", "Tax payment", version=None)
+    before = _sha(db)
+    res = api.reclassify_existing(fiscal_year=2025, db_path=db)
+    assert _sha(db) == before
+    assert res["audit_after"] is not None
+    out = _load_script().format_report(res)
+    assert "skipped split: not available" in out
+    assert "audit after: status=" in out and "unmatched_legs=" in out
+    assert "skipped (manual / unstamped): 1" in out
+
+
+def test_allowlist_accepts_new_lines(db):
+    spec = importlib.util.spec_from_file_location(
+        "goal_check_c22", ROOT / "scripts" / "goal_check.py")
+    gc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gc)
+    lines = ["kept (would demote to review): 3", "kept-demote 5040->9999: 3",
+             "skipped split: not available (schema cannot tell person-coded from "
+             "parser-coded rows)",
+             "audit after: status=warn transfer_matching=pass unmatched_legs=8"]
+    kept, dropped = gc._allow(lines, gc.RECLASSIFY_ALLOW)
+    assert kept == lines and dropped == 0
