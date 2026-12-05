@@ -11,7 +11,10 @@ Usage:
   python scripts/verify.py                       # everything
   python scripts/verify.py --paths a.py b.md     # also scan these (e.g. new untracked files)
   python scripts/verify.py --py-min /path/python # also run the full suite under another (minimum) Python
-  python scripts/verify.py --release             # everything above + the release.yml smoke steps
+  python scripts/verify.py --release             # what a PR runs, on a clean checkout: everything
+                                                 # above + release.yml smoke steps + a clean-tree
+                                                 # venv run (ruff, pytest, webapp ITs; JDK 21 found
+                                                 # via FI_JDK21_HOME, JAVA_HOME, java_home, PATH)
   python scripts/verify.py --quick               # skip the integration/architecture run
 
 Never prints values: test tails, counts and hashes only.
@@ -20,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -34,9 +39,10 @@ DB = ROOT / "data" / "db" / "financials.db"
 WORK_RECORD = ROOT / "docs" / "requirement-and-review-feedback.md"
 
 
-def _run(cmd: list[str], cwd: Path = ROOT) -> tuple[int, str, list[str]]:
+def _run(cmd: list[str], cwd: Path = ROOT,
+         env: dict[str, str] | None = None) -> tuple[int, str, list[str]]:
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace")
+                       errors="replace", env=env)
     out = (p.stdout + p.stderr).strip().splitlines()
     # Test IDs only (pytest -rf "FAILED path::name - ..."), never assertion text: a failing
     # privacy test's message could quote the value it caught.
@@ -44,9 +50,10 @@ def _run(cmd: list[str], cwd: Path = ROOT) -> tuple[int, str, list[str]]:
     return p.returncode, (out[-1] if out else ""), failed
 
 
-def _step(label: str, cmd: list[str], cwd: Path = ROOT) -> bool:
+def _step(label: str, cmd: list[str], cwd: Path = ROOT,
+          env: dict[str, str] | None = None) -> bool:
     t0 = time.monotonic()
-    rc, line, failed = _run(cmd, cwd)
+    rc, line, failed = _run(cmd, cwd, env)
     print(f"{label:<13}{line}  [{time.monotonic() - t0:.0f}s]", flush=True)
     for f in failed[:20]:
         print(f"{'':<13}{f}", flush=True)
@@ -64,17 +71,155 @@ def _fingerprint() -> str:
     return hashlib.sha256(repr(rows).encode()).hexdigest()[:12]
 
 
-def _jdk_major() -> int | None:
+def _jdk_major(java: str = "java") -> int | None:
     try:
-        p = subprocess.run(["java", "-version"], capture_output=True, text=True)
+        p = subprocess.run([java, "-version"], capture_output=True, text=True)
     except OSError:
         return None
     m = re.search(r'version "(\d+)', p.stdout + p.stderr)
     return int(m.group(1)) if m else None
 
 
+def _find_jdk21() -> tuple[bool, str | None]:
+    """(found, JAVA_HOME or None for `java` on PATH). Order: FI_JDK21_HOME, JAVA_HOME,
+    macOS java_home -v 21, then PATH. A candidate counts only if it really is >= 21."""
+    homes = [os.environ.get("FI_JDK21_HOME"), os.environ.get("JAVA_HOME")]
+    try:
+        p = subprocess.run(["/usr/libexec/java_home", "-v", "21"], capture_output=True, text=True)
+        homes.append(p.stdout.strip() if p.returncode == 0 else None)
+    except OSError:
+        pass
+    for h in homes:
+        if h and (jv := _jdk_major(str(Path(h) / "bin" / "java"))) and jv >= 21:
+            return True, h
+    if (jv := _jdk_major()) and jv >= 21:
+        return True, None
+    return False, None
+
+
+def _clean_tree_files() -> tuple[list[str], int]:
+    """Files a commit would carry (tracked + untracked-not-ignored), and the untracked count."""
+    def ls(*extra: str) -> list[str]:
+        p = subprocess.run(["git", "ls-files", "-z", *extra], cwd=ROOT, capture_output=True,
+                           text=True, encoding="utf-8")
+        return [f for f in p.stdout.split("\0") if f]
+    untracked = ls("--others", "--exclude-standard")
+    files = sorted({f for f in ls("--cached") + untracked if (ROOT / f).is_file()})
+    return files, len([f for f in untracked if (ROOT / f).is_file()])
+
+
+def _leaked(rel: str) -> bool:
+    """True if a gitignored-kind file (data, env, venv, real private) is in the copy."""
+    parts = Path(rel).parts
+    return (parts[0] in ("data", ".venv") or Path(rel).name == ".env"
+            or (parts[0] == "private" and rel != "private/institutions.example.py"
+                and not rel.endswith(".gitkeep")))
+
+
+# Clean-tree subprocesses never get the caller's PATH: an activated repo .venv puts a python
+# first whose editable ledger_agent resolves to the working tree and its real database
+# (2026-12-04: PythonBridgeIT started a real bridge that way).
+_SYS_PATH = os.pathsep.join(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+
+def _python_imports_ledger(cwd: Path, env: dict[str, str]) -> str | None:
+    """The first python/python3 on env's PATH that can import ledger_agent from *cwd*."""
+    for cmd in ("python3", "python"):
+        exe = shutil.which(cmd, path=env["PATH"])
+        if exe and subprocess.run([exe, "-c", "import ledger_agent"], cwd=cwd, env=env,
+                                  capture_output=True).returncode == 0:
+            return exe
+    return None
+
+
+def _webapp_report(webapp: Path) -> tuple[str, list[str], bool]:
+    """Counts, failing test ids and whether PythonBridgeIT ran, from the XML reports only.
+    Report bodies (system-out, failure messages) are never printed."""
+    import xml.etree.ElementTree as ET  # noqa: N817
+
+    n = skipped = fails = 0
+    failed: list[str] = []
+    bridge_ran = False
+    for x in sorted(webapp.glob("target/*-reports/TEST-*.xml")):
+        suite = ET.parse(x).getroot()
+        t, s = int(suite.get("tests", 0)), int(suite.get("skipped", 0))
+        f = int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+        n, skipped, fails = n + t, skipped + s, fails + f
+        if suite.get("name", "").endswith("PythonBridgeIT") and t > s:
+            bridge_ran = True
+        for case in suite.iter("testcase"):
+            if case.find("failure") is not None or case.find("error") is not None:
+                failed.append(f"{case.get('classname', '?')}.{case.get('name', '?')}")
+    return f"{n} tests ({skipped} skipped), {fails} failures", failed, bridge_ran
+
+
+def _clean_tree_checks(d: Path, jdk: tuple[bool, str | None]) -> bool:
+    """What a PR runs, on a clean checkout: files a commit would carry, a fresh venv from the
+    requirements files, ruff + pytest in a minimal env, then the webapp ITs (never the working
+    tree, whose webapp/../.venv talks to the real database)."""
+    files, n_untracked = _clean_tree_files()
+    tree = d / "tree"
+    for rel in files:
+        dst = tree / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+    leaks = sum(_leaked(f) for f in files)
+    print(f"{'clean tree:':<13}{len(files)} files ({n_untracked} untracked: the owner must "
+          f"commit them too); ignored-kind files in copy: {leaks}", flush=True)
+    if leaks:
+        return False
+    venv = d / "venv"          # outside the tree: webapp/../.venv must not exist there
+    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    reqs = ["-r", str(tree / "requirements.txt"), "-r", str(tree / "requirements-dev.txt")]
+    if Path(uv).exists():
+        rc1, _, _ = _run([uv, "venv", "--python", sys.executable, str(venv)], tree)
+        rc2, _, _ = _run([uv, "pip", "install", "--python", str(venv / "bin" / "python"), *reqs],
+                         tree)
+    else:
+        rc1, _, _ = _run([sys.executable, "-m", "venv", str(venv)], tree)
+        rc2, _, _ = _run([str(venv / "bin" / "python"), "-m", "pip", "install", "-q", *reqs],
+                         tree)
+    if rc1 or rc2:
+        print(f"{'clean venv:':<13}FAILED to build", flush=True)
+        return False
+    vpy = str(venv / "bin" / "python")
+    home = d / "home"
+    home.mkdir()
+    env = {"PATH": os.pathsep.join([str(venv / "bin"), _SYS_PATH]), "HOME": str(home),
+           "FI_AUDIT_DISABLED": "1", "PYTHONWARNDEFAULTENCODING": "1", "PYTHONNOUSERSITE": "1"}
+    ok = _step("clean ruff:", [vpy, "-m", "ruff", "check", "."], tree, env)
+    ok &= _step("clean pytest:", [vpy, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider"],
+                tree, env)
+    if not jdk[0]:
+        print(f"{'webapp:':<13}NOT RUN (no JDK 21) \u2014 CI will run 24 ITs you have not")
+        return ok
+    java_bin = str(Path(jdk[1] or Path(shutil.which("java") or "/usr/bin/java").parent.parent)
+                   / "bin")
+    # Real HOME only for the ~/.m2 cache; no venv on PATH, no user site-packages.
+    menv = {"PATH": os.pathsep.join([java_bin, _SYS_PATH]), "HOME": str(Path.home()),
+            "PYTHONNOUSERSITE": "1", "FI_AUDIT_DISABLED": "1"}
+    if jdk[1]:
+        menv["JAVA_HOME"] = jdk[1]
+    wd = tree / "webapp"
+    bad = _python_imports_ledger(wd, menv)
+    if bad or (tree / ".venv").exists():
+        print(f"{'webapp:':<13}REFUSED: a python on the Maven PATH imports ledger_agent, so "
+              "PythonBridgeIT would reach real data", flush=True)
+        return False
+    t0 = time.monotonic()
+    # Maven's output is never printed: it carries the bridge subprocess's stderr.
+    rc, _, _ = _run(["./mvnw", "-q", "-B", "verify"], wd, menv)
+    counts, failed, bridge_ran = _webapp_report(wd)
+    print(f"{'webapp:':<13}exit {rc}; {counts}  [{time.monotonic() - t0:.0f}s]", flush=True)
+    for f in failed[:20]:
+        print(f"{'':<13}{f}", flush=True)
+    if bridge_ran:
+        print(f"{'':<13}PythonBridgeIT RAN in the clean tree (it must skip there)", flush=True)
+    return ok and rc == 0 and not bridge_ran
+
+
 def _release_checks(py: str) -> bool:
-    """Local mirror of the release.yml smoke steps; webapp skipped without JDK >= 21."""
+    """Local mirror of the release.yml smoke steps plus a clean-checkout run."""
     ok = _step("mcp privacy:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                                 "tests/unit/test_mcp_privacy_unit.py"])
     ok &= _step("release test:", [py, "-m", "pytest", "-q", "-p", "no:cacheprovider",
@@ -96,11 +241,8 @@ def _release_checks(py: str) -> bool:
             good = False
         print(f"{'mcp zip:':<13}{'dry-run packaged ' + str(n) + ' files' if good else 'FAILED'}")
         ok &= good
-    jdk = _jdk_major()
-    if jdk is None or jdk < 21:
-        print(f"{'webapp:':<13}skipped (needs JDK 21)")
-    else:
-        ok &= _step("webapp:", ["./mvnw", "-q", "verify"], cwd=ROOT / "webapp")
+    with tempfile.TemporaryDirectory() as d:
+        ok &= _clean_tree_checks(Path(d), _find_jdk21())
     return ok
 
 
