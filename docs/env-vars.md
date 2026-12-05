@@ -11,6 +11,7 @@ Copy `.env.example` → `.env` and fill in your values.
 | `FI_DB_PATH` | `data/db/financials.db` | No | Override SQLite database path |
 | `FI_MEMORY_FILE` | `data/db/classification_memory.json` | No | Override classification memory file |
 | `FI_STATEMENTS_DIR` | `data/statements/` | No | Override statements directory for scan/onboard |
+| `FI_LOCATOR_CACHE` | `1` | No | `0` disables the persistent statement-locator cache (`data/cache/statement_locator.json`; HMAC account keys only) |
 | `FI_STATEMENT_GLOB` | `*.pdf` | No | Glob pattern for statement discovery |
 | `FI_RAW_CACHE_DIR` | `data/raw_cache/` | No | Override raw parser cache directory |
 | `FI_EXPORT_TMP_DIR` | `data/exports/_tmp/` | No | Override export scratch directory |

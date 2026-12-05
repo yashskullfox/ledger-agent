@@ -57,14 +57,17 @@ def _discover_moved() -> tuple[list[Path], list[Path]]:
         finally:
             conn.close()
         found: dict[str, list[Path]] = {"bank_x4_checking": [], "bank_x4_creditcard": []}
-        for pid, period, src, masked in rows:
-            cls = ParserRegistry.get(pid)
-            if cls is None or pid not in found:
-                continue
-            hit = statement_locator.find_statement(cls, period, masked or "", src)
-            if hit is not None and hit not in found[pid]:
-                found[pid].append(hit)
-                _PERIODS[hit] = period
+        # conftest points FI_DATA_DIR at a temp dir; read the real locator cache (HMAC keys
+        # only) but never write to it from a test (X-21).
+        with statement_locator.cache_dir_override(db.parents[1] / "cache", read_only=True):
+            for pid, period, src, masked in rows:
+                cls = ParserRegistry.get(pid)
+                if cls is None or pid not in found:
+                    continue
+                hit = statement_locator.find_statement(cls, period, masked or "", src)
+                if hit is not None and hit not in found[pid]:
+                    found[pid].append(hit)
+                    _PERIODS[hit] = period
         return found["bank_x4_checking"], found["bank_x4_creditcard"]
     except Exception:  # noqa: BLE001 - discovery is best-effort; absence means skip
         return [], []

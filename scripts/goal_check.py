@@ -17,8 +17,11 @@ Usage:
   python scripts/goal_check.py --tieout 2025               # R-01: read-only tie-out counts
   python scripts/goal_check.py --reclassify 2025 [--include-unversioned]
                                                            # C-20: DRY RUN only (no apply path)
+  python scripts/goal_check.py --reimport-preview DIR          # R-15: dry run, counts only
   python scripts/goal_check.py --tieout-diag 2026          # R-12: structure-only break diagnostic
   python scripts/goal_check.py --owner-draws statements/   # C-08: temp-DB re-import counts
+  python scripts/goal_check.py --warm-locator-cache [--pdf-root DIR ...]
+                                                           # X-21: fill data/cache (counts only)
 
 The three new modes force the local AI path (FI_AI_BACKEND=local, FI_AI_ESCALATE_UNMATCHED=0,
 FI_AI_EGRESS_MODE=mock, overriding .env) and refuse (exit 2) if that cannot be confirmed.
@@ -59,6 +62,16 @@ RECLASSIFY_ALLOW = tuple(re.compile(p) for p in (
     rf"tags changed: {_N}",
     rf"post_import: confirmed={_N}, linked={_N}, reconciled={_N}, unmatched={_N}",
     rf"would change: {_N}",
+))
+REIMPORT_ALLOW = tuple(re.compile(p) for p in (
+    r"reimport_statements \(R-15\): DRY RUN, no writes",
+    rf"statement {_N}: status=(?:ok|not_imported|no_parser|parse_error) "
+    rf"parser=(?:unknown|[A-Za-z0-9_.-]{{1,60}}) period=(?:unknown|\d{{4}}-\d{{2}}) "
+    rf"removed={_N} added={_N} codes_restored={_N} codes_restored_fallback={_N} "
+    rf"unmatched_old={_N} unmatched_new={_N} lost_specific={_N} "
+    r"tieout_before=(?:true|false|n/a) tieout_after=(?:true|false|n/a)",
+    rf"totals: removed={_N} added={_N} codes_restored={_N} codes_restored_fallback={_N} "
+    rf"unmatched_old={_N} unmatched_new={_N} lost_specific={_N}",
 ))
 OWNER_DRAW_ALLOW = tuple(re.compile(p) for p in (
     rf"statements imported={_N} skipped={_N} failed={_N}",
@@ -149,6 +162,90 @@ def _lines_tie(api, fy: int) -> str:
     other = detail == lines.get("20_other_deductions", Decimal("0"))
     return (f"FY{fy} form1065: lines tie to total deductions={tie}; "
             f"line-20 detail ties={other}; provisional={bool(getattr(f, 'provisional', False))}")
+
+
+_PERIOD_OK = re.compile(r"\d{4}-\d{2}")
+
+
+def _balance_line(api, fy: int) -> str:
+    from decimal import Decimal
+
+    try:
+        with _silenced():
+            bs = api.generate_balance_sheet(fy)
+        gap = Decimal(str(bs.total_assets)) - (
+            Decimal(str(bs.total_liabilities)) + Decimal(str(bs.total_equity)))
+        return f"FY{fy} balance sheet: balances={abs(gap) <= Decimal('1')}"
+    except Exception as exc:  # noqa: BLE001 - report the type only
+        return f"FY{fy} balance sheet: unavailable ({type(exc).__name__})"
+
+
+def _tax_line(api, fy: int, today: dt.date | None = None) -> str:
+    try:
+        with _silenced():
+            est = api.pte_estimate(fy)
+        full = getattr(est, "basis", "") == "full_year"
+        through = _safe(_PERIOD_OK, getattr(est, "through_period", None) or f"{fy}-12")
+        complete = not getattr(est, "missing_statements", None)
+        year_over = fy < (today or dt.date.today()).year
+        matches = (not full) == (not complete or not year_over)
+        return (f"FY{fy} tax: basis={'full_year' if full else 'qtd'} through={through} "
+                f"coverage_complete={complete} basis_matches_coverage={matches}")
+    except Exception as exc:  # noqa: BLE001
+        return f"FY{fy} tax: unavailable ({type(exc).__name__})"
+
+
+def _coding_bucket(code: str) -> str:
+    from ledger_agent.core.accounting import pnl
+
+    code = (code or "").strip()
+    if not code:
+        return "unclassified"
+    if code == "9000":
+        return "transfers"
+    if code == "9999":
+        return "suspense"
+    if code == "5999":
+        return "review"
+    if code in pnl.STCG_GAIN | pnl.STCG_LOSS | pnl.LTCG_CODES:
+        return "trades"
+    if code in pnl.EQUITY_DRAW_CODES or code == "3040":
+        return "owner_draws"
+    if code in ("5021", "5040"):
+        return "payroll"
+    if code in ("5045", "5055"):
+        return "taxes"
+    if code.startswith("4"):
+        return "revenue"
+    if code.startswith("5"):
+        return "opex"
+    return "other"
+
+
+def _coding_line(fy: int) -> str:
+    keys = ("transfers", "trades", "opex", "payroll", "taxes", "owner_draws", "revenue",
+            "review", "suspense", "unclassified")
+    try:
+        with _silenced():
+            from ledger_agent.core.database import get_conn
+
+            with get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT coa_code, classifier_version FROM transactions "
+                    "WHERE statement_period LIKE ?", (f"{fy}-%",)).fetchall()
+            counts = dict.fromkeys(keys, 0)
+            stamped = 0
+            for code, ver in rows:
+                b = _coding_bucket(code)
+                if b in counts:
+                    counts[b] += 1
+                if ver:
+                    stamped += 1
+        pct = (100 * stamped // len(rows)) if rows else 0
+        body = " ".join(f"{k}={counts[k]}" for k in keys)
+        return f"FY{fy} coding: transactions={len(rows)} {body} auto_coded_pct={pct}"
+    except Exception as exc:  # noqa: BLE001
+        return f"FY{fy} coding: unavailable ({type(exc).__name__})"
 
 
 def _transfer_triage(api, fy: int) -> list[str]:
@@ -278,6 +375,62 @@ def _reclassify_lines(fy: int, include_unversioned: bool) -> list[str]:
         return [f"FY{fy} reclassify: unavailable ({type(exc).__name__})"]
     kept, dropped = _allow(text.splitlines(), RECLASSIFY_ALLOW)
     return [f"FY{fy} reclassify: {k}" for k in kept] + [f"FY{fy} reclassify: dropped={dropped}"]
+
+
+def _reimport_preview_lines(path: str) -> list[str]:
+    """DRY RUN only: the apply path is never reachable from here."""
+    folder = Path(path).expanduser()
+    if not folder.is_dir():
+        return ["reimport-preview: statements folder not found"]
+    try:
+        with _silenced():
+            from ledger_agent.core import api
+            from ledger_agent.core.database import _resolve_db_path
+
+            rep = _load_script("reimport_statements")
+            res = api.reimport_statements(
+                [folder], dry_run=True, db_path=_resolve_db_path(None))
+            text = rep.format_report(res)
+    except Exception as exc:  # noqa: BLE001
+        return [f"reimport-preview: unavailable ({type(exc).__name__})"]
+    kept, dropped = _allow(text.splitlines(), REIMPORT_ALLOW)
+    out = [f"reimport-preview: {k}" for k in kept] + [f"reimport-preview: dropped={dropped}"]
+    years = sorted({int(s["period"][:4]) for s in res.get("statements", [])
+                    if s.get("status") == "ok" and str(s.get("period", ""))[:4].isdigit()})
+    return out + _reimport_audit_after_lines(folder, years)
+
+
+def _reimport_audit_after_lines(folder: Path, years: list[int]) -> list[str]:
+    """R-16: audit each re-imported year on a TEMP COPY that has been re-imported (the
+    real DB is only read; ``FI_DB_PATH`` is redirected and restored)."""
+    if not years:
+        return []
+    import os
+    import tempfile
+
+    prev_env = os.environ.get("FI_DB_PATH")
+    lines: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="r16_audit_") as tmp:
+            with _silenced():
+                from ledger_agent.core import api
+                from ledger_agent.core.database import _resolve_db_path
+
+                work = Path(tmp) / "preview.db"
+                api._sqlite_copy(_resolve_db_path(None), work)
+                api.reimport_statements([folder], dry_run=False, db_path=work,
+                                        backup_dir=Path(tmp) / "bak")
+                os.environ["FI_DB_PATH"] = str(work)
+                for fy in years:
+                    lines.append(_audit_line(api, fy))
+    except Exception as exc:  # noqa: BLE001 — report the type only
+        return [f"reimport-preview: audit after unavailable ({type(exc).__name__})"]
+    finally:
+        if prev_env is None:
+            os.environ.pop("FI_DB_PATH", None)
+        else:
+            os.environ["FI_DB_PATH"] = prev_env
+    return [f"reimport-preview: {ln.replace(' audit: ', ' audit after: ', 1)}" for ln in lines]
 
 
 def _owner_draw_lines(path: str) -> list[str]:
@@ -434,6 +587,49 @@ def _import_preview_lines(path: str) -> list[str]:
     return kept
 
 
+def _warm_locator_lines(db_path: Path | None = None, pdf_roots: tuple = ()) -> list[str]:
+    """X-21: fill the persistent statement-locator cache (the one sanctioned writer)."""
+    try:
+        with _silenced():
+            import ledger_agent.core.parsers  # noqa: F401  (registers parsers)
+            from ledger_agent.core import statement_locator as sl
+            from ledger_agent.core.database import _resolve_db_path
+            from ledger_agent.core.parsers.registry import ParserRegistry
+
+            conn = _ro_connect(Path(db_path) if db_path else _resolve_db_path(None))
+            try:
+                rows = conn.execute(
+                    "SELECT i.parser_id, i.statement_period, i.source_file,"
+                    " a.account_number_masked FROM imported_statements i"
+                    " LEFT JOIN accounts a ON a.id = i.account_id").fetchall()
+            finally:
+                conn.close()
+            sl.clear_cache()
+            roots_by: dict = {}
+            n_rows = located = 0
+            for pid, period, src, masked in rows:
+                cls = ParserRegistry.get(pid)
+                if cls is None:
+                    continue
+                n_rows += 1
+                roots = sl.roots_for(src, pdf_roots)
+                roots_by.setdefault(pid, []).extend(r for r in roots if r not in roots_by[pid])
+                if sl.find_statement(cls, period, masked or "", src, pdf_roots) is not None:
+                    located += 1
+            total = complete = 0
+            for pid, roots in roots_by.items():
+                cls = ParserRegistry.get(pid)
+                for pdf in sl.candidates(cls, roots):
+                    total += 1
+                    complete += sl._meta(cls, pdf) is not None
+            sl.flush()
+            entries = len(sl._load())
+    except Exception as exc:  # noqa: BLE001
+        return [f"locator cache: unavailable ({type(exc).__name__})"]
+    return [f"locator cache: parsers={len(roots_by)} rows={n_rows} located={located} "
+            f"entries={entries} meta_complete={complete}"]
+
+
 def _owner_modes(argv: list[str]) -> int:
     import argparse
 
@@ -445,6 +641,8 @@ def _owner_modes(argv: list[str]) -> int:
     ap.add_argument("--include-unversioned", action="store_true")
     ap.add_argument("--owner-draws", default=None)
     ap.add_argument("--import-preview", default=None)
+    ap.add_argument("--reimport-preview", default=None)
+    ap.add_argument("--warm-locator-cache", action="store_true")
     args = ap.parse_args(argv)
     if not _force_local_ai():
         print("refused: could not force the local AI backend")
@@ -464,11 +662,17 @@ def _owner_modes(argv: list[str]) -> int:
     if args.import_preview is not None:
         for line in _import_preview_lines(args.import_preview):
             print(line)
+    if args.reimport_preview is not None:
+        for line in _reimport_preview_lines(args.reimport_preview):
+            print(line)
+    if args.warm_locator_cache:
+        for line in _warm_locator_lines(pdf_roots=tuple(Path(r) for r in args.pdf_root)):
+            print(line)
     return 0
 
 
 _NEW_FLAGS = ("--tieout", "--tieout-diag", "--reclassify", "--owner-draws",
-              "--import-preview")
+              "--import-preview", "--reimport-preview", "--warm-locator-cache")
 
 
 def main(argv: list[str]) -> int:
@@ -490,6 +694,9 @@ def main(argv: list[str]) -> int:
     for fy in years:
         print(_audit_line(api, fy))
         print(_lines_tie(api, fy))
+        print(_balance_line(api, fy))
+        print(_tax_line(api, fy))
+        print(_coding_line(fy))
     with _silenced():
         unavailable = privacy.protected_names_unavailable()
     print("goal7 names configured: "

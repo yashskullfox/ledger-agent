@@ -3,7 +3,7 @@
 scripts/verify.py  –  one-command review check for the concertmaster (and anyone).
 
 Runs, with compact output (one line each):
-  ruff · full pytest · integration+architecture pytest · redaction scanner (all tracked files,
+  ruff · ONE full pytest run (int+arch counts are derived from its junit XML) · redaction scanner (all tracked files,
   plus any --paths, plus the Phase-14 section of the scan-exempt work record) · real-DB
   `transactions` fingerprint before/after the test runs (read-only; skipped if no DB).
 
@@ -15,7 +15,7 @@ Usage:
                                                  # above + release.yml smoke steps + a clean-tree
                                                  # venv run (ruff, pytest, webapp ITs; JDK 21 found
                                                  # via FI_JDK21_HOME, JAVA_HOME, java_home, PATH)
-  python scripts/verify.py --quick               # skip the integration/architecture run
+  python scripts/verify.py --quick               # ignore tests/integration in the pytest run
 
 Never prints values: test tails, counts and hashes only.
 """
@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -281,6 +282,27 @@ def _release_checks(py: str) -> bool:
     return ok
 
 
+def _print_int_arch(junit: Path) -> bool:
+    """int+arch counts from the single pytest run's junit XML (counts only, no messages)."""
+    try:
+        root = ET.parse(junit).getroot()
+    except (OSError, ET.ParseError):
+        print(f"{'int+arch:':<13}no junit XML from the pytest run")
+        return False
+    passed = skipped = failed = 0
+    for tc in root.iter("testcase"):
+        if not tc.get("classname", "").startswith(("tests.integration", "tests.architecture")):
+            continue
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed += 1
+        elif tc.find("skipped") is not None:
+            skipped += 1
+        else:
+            passed += 1
+    print(f"{'int+arch:':<13}{passed} passed, {skipped} skipped, {failed} failed (same run)")
+    return failed == 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--paths", nargs="*", default=[])
@@ -295,10 +317,14 @@ def main() -> int:
     fp_before = _fingerprint()
     print(f"{'fingerprint:':<13}{fp_before}  [{time.monotonic() - t0:.0f}s]", flush=True)
     ok &= _step("ruff:", [py, "-m", "ruff", "check", "."])
-    ok &= _step("pytest:", [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider"])
-    if not a.quick:
-        ok &= _step("int+arch:", [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",
-                                  "tests/integration/", "tests/architecture/"])
+    with tempfile.TemporaryDirectory() as jd:
+        junit = Path(jd) / "pytest.xml"
+        cmd = [py, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", f"--junitxml={junit}"]
+        if a.quick:
+            cmd.append("--ignore=tests/integration")
+        ok &= _step("pytest:", cmd)
+        if not a.quick:
+            ok &= _print_int_arch(junit)
     if a.py_min:
         with tempfile.TemporaryDirectory() as d:
             ok &= _step("py-min:", [a.py_min, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider",

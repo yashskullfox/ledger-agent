@@ -62,7 +62,6 @@ class BankX4CheckingParser(BaseStatementParser):
 
     PARSER_ID = "bank_x4_checking"
     INSTITUTION = "Bank X4"
-
     @classmethod
     def can_parse(cls, text: str) -> bool:
         if not _CFG.get("detect"):
@@ -166,16 +165,49 @@ class BankX4CheckingParser(BaseStatementParser):
     _TX_RE = re.compile(
         r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})(?!\d)"
         r"(.*?)"
-        r"\$([\d,]+\.\d{2})(-?)\s*$",
+        # amount forms: $1.00  $1.00-  -$1.00  ($1.00)  $ 1.00  1.00  1.00-  (R-13)  # redaction: allow
+        # A bare (no-$) amount must have valid thousands grouping and not touch a digit,
+        # so a glued reference number + amount stays unparsed instead of mis-read.
+        r"(?:[-(]\s*)?(?:\$\s*([\d,]+\.\d{2})|(?<![\d,.])(\d{1,3}(?:,\d{3})*\.\d{2}))"
+        r"\s*[-)]?\s*$",
         re.IGNORECASE,
     )
 
     _CUST_DEP_RE = re.compile(
-        r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})"
-        r"\d{10}"                    # fixed 10-digit ref (BANK_X4 ACH deposits)
+        r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*(\d{1,2})\s*"
+        r"\d{10}\s*"                # fixed 10-digit ref (BANK_X4 ACH deposits)
         r"([\d,]+\.\d{2})\s*$",     # amount, no dollar sign
         re.IGNORECASE,
     )
+
+    _DATE_PREFIX_RE = re.compile(
+        r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s*\d{1,2}(?!\d)", re.IGNORECASE)
+    _ANY_AMOUNT_RE = re.compile(r"\d[\d,]*\.\d{2}")
+
+    @classmethod
+    def _wrap_continues(cls, prev: str, cur: str) -> bool:
+        """True when ``cur`` is the amount-bearing second line of a wrapped transaction:
+        ``prev`` is dated with no amount, ``cur`` is undated, has an amount, is not a total."""
+        return bool(cls._DATE_PREFIX_RE.match(prev) and not cls._ANY_AMOUNT_RE.search(prev)
+                    and not cls._DATE_PREFIX_RE.match(cur)
+                    and cls._ANY_AMOUNT_RE.search(cur)
+                    and "total" not in cur.lower()
+                    and cls._TX_RE.match(prev.rstrip() + " " + cur.strip()))
+
+    @classmethod
+    def _join_wrapped(cls, lines: list[str]) -> list[str]:
+        out: list[str] = []
+        skip = False
+        for i, ln in enumerate(lines):
+            if skip:
+                skip = False
+                continue
+            if i + 1 < len(lines) and cls._wrap_continues(ln, lines[i + 1]):
+                out.append(ln.rstrip() + " " + lines[i + 1].strip())
+                skip = True
+            else:
+                out.append(ln)
+        return out
 
     def _parse_section(self, lines: list[str], year: int, period: str,
                        is_debit: bool) -> list[Transaction]:
@@ -186,7 +218,7 @@ class BankX4CheckingParser(BaseStatementParser):
             start_pat = r"^Other Deposits\s*$"
             end_pat = r"^Total Other Deposits"
 
-        section_lines = _slice_section(lines, start_pat, end_pat)
+        section_lines = self._join_wrapped(_slice_section(lines, start_pat, end_pat))
         txns: list[Transaction] = []
 
         for line in section_lines:
@@ -196,7 +228,7 @@ class BankX4CheckingParser(BaseStatementParser):
             month_int = _MONTH_MAP.get(m.group(1).lower()[:3], 1)
             day = int(m.group(2))
             desc_raw = m.group(3).strip()
-            amt_str = m.group(4)
+            amt_str = m.group(4) or m.group(5)
             try:
                 txn_date = date(year, month_int, day)
             except ValueError:
@@ -264,6 +296,29 @@ class BankX4CheckingParser(BaseStatementParser):
         return txns
 
 
+_GAP_FACTOR = 0.5  # insert a space when the gap exceeds half the previous char's width
+
+
+def _join_chars(chars: list[dict]) -> str:
+    """Join one row of PDF chars left to right.
+
+    Text is concatenated as-is (dates such as ``Jun05`` stay glued) except for one
+    boundary: digit followed by a digit, ``$``, ``(`` or ``-`` after a horizontal gap larger
+    than ``_GAP_FACTOR`` x the previous char's width gets ONE space, so a reference number
+    and the amount in the next column do not fuse (R-13)."""
+    out: list[str] = []
+    prev = None
+    for ch in sorted(chars, key=lambda c: c["x0"]):
+        text = ch["text"]
+        if (prev is not None and prev["text"][-1:].isdigit()
+                and (text[:1].isdigit() or text[:1] in ("$", "(", "-"))
+                and ch["x0"] - prev["x1"] > _GAP_FACTOR * (prev["x1"] - prev["x0"])):
+            out.append(" ")
+        out.append(text)
+        prev = ch
+    return "".join(out)
+
+
 def _extract_lines_by_y(pdf_path: Path) -> list[str]:
     """Reconstruct text lines by grouping PDF chars sharing the same vertical position."""
     import pdfplumber
@@ -274,9 +329,7 @@ def _extract_lines_by_y(pdf_path: Path) -> list[str]:
             for c in page.chars:
                 rows[round(c["top"])].append(c)
             for y in sorted(rows):
-                line = "".join(
-                    ch["text"] for ch in sorted(rows[y], key=lambda ch: ch["x0"])
-                )
+                line = _join_chars(rows[y])
                 if line.strip():
                     lines.append(line.strip())
     return lines
