@@ -85,6 +85,18 @@ def test_no_workflow_has_inline_python_assertion():
             assert not re.search(r"\bassert\b", m.group(1)), f"{wf.name}: inline python assert"
 
 
+def test_no_workflow_runs_a_bare_mvn_and_the_wrapper_is_pinned():
+    """X-20: Maven comes from the tracked wrapper, never the runner image's own `mvn`."""
+    bare = re.compile(r"(^|[\s;&|(])mvn(\s|$)")
+    for wf in WORKFLOWS:
+        doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
+        for job in doc["jobs"].values():
+            for step in job.get("steps", []):
+                for line in str(step.get("run", "")).splitlines():
+                    assert not bare.search(line), f"{wf.name}: bare mvn: {line.strip()[:60]}"
+    assert (ROOT / "webapp/.mvn/wrapper/maven-wrapper.properties").is_file()
+
+
 def test_all_workflows_parse():
     for wf in WORKFLOWS:
         assert yaml.safe_load(wf.read_text(encoding="utf-8")), wf.name
