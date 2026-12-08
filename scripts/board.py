@@ -197,6 +197,11 @@ def cmd_sweep(a) -> None:
            p != "private/institutions.example.py" for p in changed):
         print("⚠ tree: change under private/, data/ or statements/ (must stay untracked)")
         warn += 1
+    staged_new = len(_git("diff", "--cached", "--name-only", "--diff-filter=A").split())
+    if staged_new:
+        print(f"⚠ index: {staged_new} staged files not in HEAD "
+              "(commit them with the change that uses them)")
+        warn += 1
     committed = len([p for p in before if p not in now])
     if committed:
         print(f"tree: {committed} files no longer uncommitted since snapshot (owner commit?)")

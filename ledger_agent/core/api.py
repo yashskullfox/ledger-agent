@@ -1736,6 +1736,7 @@ def reconcile_year(
 # ── C-20: re-apply current classification rules to already-imported rows ──────
 
 _RECLASSIFY_EXCLUDED_TYPES = ("buy", "sell", "prior_period_adjustment")
+_REVIEW_CODES = ("9000", "9999")  # C-22: review/suspense codes; reclassify never moves to them
 
 
 def _sqlite_copy(src: Path, dest: Path) -> None:
@@ -1819,8 +1820,37 @@ def _reclassify_in_place(
             kept_confirmed += 1  # opposite leg exists: the flag stands
             continue
         to_classify.append(txn)
+    snap_cols = ("coa_code", "coa_name", "classifier_version", "confidence",
+                 "classification_lock_at", "is_transfer", "tags")
+    snapshot: dict = {}
+    if to_classify:
+        with get_conn() as conn:
+            for t in to_classify:
+                snapshot[t.id] = tuple(conn.execute(
+                    f"SELECT {', '.join(snap_cols)} FROM transactions WHERE id=?", (t.id,)
+                ).fetchone())
     classify_batch(to_classify, reset_transfer=True, audit=audit_changes,
                    audit_source="c20_reclassify")
+
+    # C-22: never demote.  A new review/suspense code (9999, or 9000 over a specific
+    # code) loses information, so that row is restored exactly as it was.
+    kept_demote = 0
+    demote_pairs: Counter = Counter()
+    if snapshot:
+        with get_conn() as conn:
+            for tx_id, old in snapshot.items():
+                new_code = conn.execute(
+                    "SELECT coa_code FROM transactions WHERE id=?", (tx_id,)
+                ).fetchone()[0] or ""
+                old_code = old[0] or ""
+                if (old_code and new_code != old_code
+                        and (new_code == "9999"
+                             or (new_code == "9000" and old_code not in _REVIEW_CODES))):
+                    conn.execute(
+                        f"UPDATE transactions SET {', '.join(c + '=?' for c in snap_cols)}"
+                        " WHERE id=?", (*old, tx_id))
+                    kept_demote += 1
+                    demote_pairs[f"{old_code}->{new_code}"] += 1
 
     # Transfer confirmation / PTET linking / reconciliation: the import-time hook.
     ents = sorted({e for _, e, _ in selected if e})
@@ -1845,8 +1875,24 @@ def _reclassify_in_place(
         t2f += int(f0 and not f1)
         f2t += int(f1 and not f0)
         tags_changed += int(g1 != g0)
+    audit_after = None
+    if not audit_changes and fiscal_year:
+        try:
+            aud = audit_year(int(fiscal_year))
+            tm = next((c for c in aud["checks"] if c["name"] == "transfer_matching"), None)
+            audit_after = {
+                "status": str(aud["status"]),
+                "transfer_matching": str(tm["status"]) if tm else "absent",
+                "unmatched_legs": sum(
+                    1 for d in (tm["details"] if tm else []) if d.get("kind") == "unmatched"),
+            }
+        except Exception:  # noqa: BLE001 - the audit line is informational
+            audit_after = None
     return {
         "candidates": len(selected),
+        "kept_demote": kept_demote,
+        "kept_demote_pairs": dict(sorted(demote_pairs.items())),
+        "audit_after": audit_after,
         "skipped_manual": skipped_manual,
         "kept_confirmed_transfer": kept_confirmed,
         "changed": changed,
@@ -1875,6 +1921,9 @@ def reclassify_existing(
     flag survives only when an opposite leg exists (kept untouched) or the current rules
     re-derive it.  Rows with a code but no classifier stamp (set by a person or the
     parser) are skipped and counted as manual, unless ``include_unversioned``.
+    C-22: a change that would demote a specific code to review/suspense (9999, or 9000)
+    is not applied (counted as ``kept_demote``).  The schema cannot tell person-coded
+    rows from parser-coded ones (neither writes a stamp or lock), so there is no split.
 
     Dry run (default) works on a throw-away copy of the DB, so the real file is only
     read.  ``apply`` first copies the DB to ``backup_dir`` (default ``data/backups``).
@@ -1923,3 +1972,277 @@ def reclassify_existing(
     result["backup_created"] = bool(backup and backup.is_file())
     result["backup_path"] = str(backup) if backup else None
     return result
+
+
+# ── R-15: owner-run re-import of already-imported statements ──────────────────
+
+_REIMPORT_KEEP_COLS = ("coa_code", "coa_name", "classifier_version", "confidence",
+                       "classification_lock_at", "is_transfer", "tags", "notes")
+
+
+def _norm_desc(text: str) -> str:
+    return " ".join(str(text or "").lower().split())
+
+
+def _reimport_key(date_s: str, amount, desc: str) -> tuple:
+    try:
+        amt = str(Decimal(str(amount)).quantize(Decimal("0.01")))
+    except Exception:  # noqa: BLE001
+        amt = str(amount)
+    return (str(date_s), amt, _norm_desc(desc))
+
+
+def _statement_tie(account_id: str, period: str) -> bool | None:
+    """True/False when the stored opening + transactions = closing (cent tolerance),
+    with the same coverage as ``find_breaks``; None when the statement is not covered."""
+    from ledger_agent.core.database import get_conn
+
+    with get_conn() as conn:
+        snap = conn.execute(
+            "SELECT s.beginning_balance, s.ending_balance, a.account_type"
+            " FROM account_snapshots s JOIN accounts a ON a.id = s.account_id"
+            " WHERE s.account_id=? AND s.statement_period=?", (account_id, period)).fetchone()
+        # same coverage as scripts/tieout_report.find_breaks
+        if (snap is None or snap[0] is None or snap[1] is None
+                or snap[2] not in ("checking", "savings")):
+            return None
+        amts = [r[0] for r in conn.execute(
+            "SELECT amount FROM transactions WHERE account_id=? AND statement_period=?",
+            (account_id, period))]
+    try:
+        diff = Decimal(str(snap[0])) + sum((Decimal(str(a)) for a in amts), Decimal("0")) \
+            - Decimal(str(snap[1]))
+    except Exception:  # noqa: BLE001
+        return None
+    return abs(diff) <= Decimal("0.01")
+
+
+def _reimport_one(stmt, pdf_name: str) -> dict:
+    """Replace one stored statement (DB selected by ``FI_DB_PATH``).  Counts only."""
+    from ledger_agent.core.database import (
+        AccountRepo,
+        ImportRegistry,
+        PositionRepo,
+        SnapshotRepo,
+        TransactionRepo,
+        get_conn,
+    )
+
+    out = {"status": "ok", "removed": 0, "added": 0, "codes_restored": 0,
+           "unmatched_old": 0, "unmatched_new": 0, "tieout_after": None, "entity": None,
+           "year": None, "codes_restored_fallback": 0, "lost_specific": 0,
+           "tieout_before": None, "parser": str(stmt.parser_id or "unknown"),
+           "period": str(stmt.statement_period or "unknown")}
+    acct = AccountRepo.find(stmt.institution, stmt.account_number_masked or "****")
+    period = stmt.statement_period
+    if acct is None or not ImportRegistry.already_imported(acct.id, period):
+        out["status"] = "not_imported"
+        return out
+    out["entity"] = acct.entity_id
+    out["year"] = int(str(period)[:4]) if str(period)[:4].isdigit() else None
+
+    out["tieout_before"] = _statement_tie(acct.id, period)
+    cols = ", ".join(("date", "description", "amount") + _REIMPORT_KEEP_COLS)
+    with get_conn() as conn:
+        old_rows = conn.execute(
+            f"SELECT {cols} FROM transactions WHERE account_id=? AND statement_period=?",
+            (acct.id, period)).fetchall()
+        conn.execute("DELETE FROM transactions WHERE account_id=? AND statement_period=?",
+                     (acct.id, period))
+        conn.execute("DELETE FROM account_snapshots WHERE account_id=? AND statement_period=?",
+                     (acct.id, period))
+        conn.execute("DELETE FROM imported_statements WHERE account_id=? AND statement_period=?",
+                     (acct.id, period))
+    out["removed"] = len(old_rows)
+
+    for t in stmt.transactions:
+        t.account_id = acct.id
+    TransactionRepo.bulk_insert(stmt.transactions)
+    to_classify = [t for t in stmt.transactions if not t.coa_code]
+    if to_classify:
+        from ledger_agent.core.intelligence.classifier import classify_batch
+        classify_batch(to_classify)
+    if stmt.positions:
+        for p in stmt.positions:
+            p.account_id = acct.id
+        PositionRepo.upsert_period(stmt.positions)
+    if stmt.snapshot:
+        stmt.snapshot.account_id = acct.id
+        SnapshotRepo.upsert(stmt.snapshot)
+    ImportRegistry.record(pdf_name, stmt.parser_id, acct.id, period)
+
+    # Keep human work: pass 1 pairs old and new rows on (date, amount, normalised
+    # description); pass 2 pairs the leftovers on (date, amount) when unique on both sides.
+    pool: dict = {}
+    for r in old_rows:
+        pool.setdefault(_reimport_key(r["date"], r["amount"], r["description"]), []).append(r)
+    review = ("", *_REVIEW_CODES)
+    counts = {"exact": 0, "fallback": 0}
+    with get_conn() as conn:
+        new_rows = conn.execute(
+            "SELECT id, date, description, amount, coa_code FROM transactions"
+            " WHERE account_id=? AND statement_period=? ORDER BY id", (acct.id, period)
+        ).fetchall()
+
+        def _apply(old, n, kind):
+            old_code = old["coa_code"] or ""
+            new_code = n["coa_code"] or ""
+            # never demote: an old review/empty code never overwrites a new specific one
+            if old_code and (old_code not in review or new_code in review):
+                if old_code != new_code:
+                    counts[kind] += 1
+                sets = ", ".join(f"{c}=?" for c in _REIMPORT_KEEP_COLS)
+                conn.execute(f"UPDATE transactions SET {sets} WHERE id=?",
+                             (*[old[c] for c in _REIMPORT_KEEP_COLS], n["id"]))
+            elif old["notes"]:
+                conn.execute("UPDATE transactions SET notes=? WHERE id=?",
+                             (old["notes"], n["id"]))
+
+        left_new = []
+        for n in new_rows:
+            bucket = pool.get(_reimport_key(n["date"], n["amount"], n["description"]))
+            if bucket:
+                _apply(bucket.pop(0), n, "exact")
+            else:
+                left_new.append(n)
+        left_old = [r for v in pool.values() for r in v]
+        by_old: dict = {}
+        for r in left_old:
+            by_old.setdefault(_reimport_key(r["date"], r["amount"], "")[:2], []).append(r)
+        by_new: dict = {}
+        for n in left_new:
+            by_new.setdefault(_reimport_key(n["date"], n["amount"], "")[:2], []).append(n)
+        paired_old: set = set()
+        paired_new = 0
+        for k, olds in by_old.items():
+            news = by_new.get(k, [])
+            if len(olds) == 1 and len(news) == 1:
+                _apply(olds[0], news[0], "fallback")
+                paired_old.add(id(olds[0]))
+                paired_new += 1
+    rest_old = [r for r in left_old if id(r) not in paired_old]
+    out["codes_restored"] = counts["exact"]
+    out["codes_restored_fallback"] = counts["fallback"]
+    out["unmatched_new"] = len(left_new) - paired_new
+    out["unmatched_old"] = len(rest_old)
+    out["lost_specific"] = sum(
+        1 for r in rest_old
+        if (r["coa_code"] and r["coa_code"] not in review) or r["classification_lock_at"])
+    out["added"] = len(new_rows)
+    out["tieout_after"] = _statement_tie(acct.id, period)
+    return out
+
+
+def reimport_statements(
+    paths,
+    *,
+    dry_run: bool = True,
+    db_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> dict:
+    """R-15: replace the stored parse of already-imported statements.
+
+    ``import_statements`` skips any (account, period) already imported, so parser fixes
+    never reach stored rows.  For each named PDF (files, or folders searched for PDFs)
+    this finds its (account, period) row, deletes that statement's transactions,
+    snapshot and registry row, imports it fresh, then restores ``coa_code`` and its
+    classifier meta onto new rows that match on (date, amount, normalised description)
+    (never demoting a specific code to review/empty).  PDFs whose statement was never
+    imported are reported ``not_imported`` and left alone (use the normal import).
+    Everything is parsed before anything is written.
+
+    Dry run (default) works on a throw-away copy of the DB; the real file is only read.
+    ``dry_run=False`` first copies the DB to ``backup_dir`` (default ``data/backups``) and
+    on any failure restores the DB from that backup.  Classifier memory is a temporary
+    copy and only the local rule backend runs.  Returns counts, words and booleans only.
+    """
+    import shutil
+    import tempfile
+
+    import ledger_agent.core.parsers  # noqa: F401 - trigger auto-discovery
+    from ledger_agent.core.config import DATA_DIR
+    from ledger_agent.core.database import _resolve_db_path
+    from ledger_agent.core.intelligence import ai_backend
+    from ledger_agent.core.intelligence import memory as mem_mod
+    from ledger_agent.core.intelligence.ai_backend.local_backend import LocalBackend
+    from ledger_agent.core.parsers.base import BaseStatementParser
+    from ledger_agent.core.parsers.registry import ParserRegistry
+
+    real = _resolve_db_path(db_path)
+    if not real.is_file():
+        raise FileNotFoundError("database file not found")
+    pdfs: list[Path] = []
+    for p in paths:
+        p = Path(p).expanduser()
+        pdfs.extend(sorted(p.rglob("*.pdf")) if p.is_dir() else [p])
+
+    parsed: list[tuple[str, object | None, str]] = []  # (file name, statement, failure)
+    for pdf in pdfs:
+        try:
+            cls = ParserRegistry.detect(BaseStatementParser.extract_text(pdf))
+            if cls is None:
+                parsed.append((pdf.name, None, "no_parser"))
+            else:
+                parsed.append((pdf.name, cls().parse(pdf), ""))
+        except Exception:  # noqa: BLE001
+            parsed.append((pdf.name, None, "parse_error"))
+
+    prev_env = os.environ.get("FI_DB_PATH")
+    prev_mem, prev_backend = mem_mod._memory, ai_backend._instance
+    backup: Path | None = None
+    results: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="r15_reimport_") as tmp:
+        try:
+            if not dry_run:
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                backup = (backup_dir or (DATA_DIR / "backups")) / f"{real.stem}-pre-r15-{stamp}.db"
+                _sqlite_copy(real, backup)
+                work = real
+            else:
+                work = Path(tmp) / "dryrun.db"
+                _sqlite_copy(real, work)
+            mem_file = Path(tmp) / "classification_memory.json"
+            if Path(mem_mod.MEMORY_FILE).is_file():
+                shutil.copy2(mem_mod.MEMORY_FILE, mem_file)
+            mem_mod._memory = mem_mod.ClassificationMemory(mem_file)
+            ai_backend._instance = LocalBackend()
+            os.environ["FI_DB_PATH"] = str(work)
+            from ledger_agent.core.database import init_db
+            init_db()
+            try:
+                years: dict[str, set[int]] = {}
+                for name, stmt, failure in parsed:
+                    if stmt is None:
+                        results.append({"status": failure, "removed": 0, "added": 0,
+                                        "codes_restored": 0, "unmatched_old": 0,
+                                        "unmatched_new": 0, "tieout_after": None,
+                                        "tieout_before": None, "lost_specific": 0,
+                                        "codes_restored_fallback": 0,
+                                        "parser": "unknown", "period": "unknown"})
+                        continue
+                    res = _reimport_one(stmt, name)
+                    if res["status"] == "ok" and res["entity"] and res["year"]:
+                        years.setdefault(res["entity"], set()).add(res["year"])
+                    results.append(res)
+                if years:
+                    post_import(sorted(years), years)
+            except Exception:
+                if backup is not None:
+                    _sqlite_copy(backup, real)
+                raise
+        finally:
+            mem_mod._memory, ai_backend._instance = prev_mem, prev_backend
+            if prev_env is None:
+                os.environ.pop("FI_DB_PATH", None)
+            else:
+                os.environ["FI_DB_PATH"] = prev_env
+    keys = ("removed", "added", "codes_restored", "codes_restored_fallback",
+            "unmatched_old", "unmatched_new", "lost_specific")
+    return {
+        "applied": not dry_run,
+        "statements": [{k: r[k] for k in ("status", "parser", "period", "tieout_before",
+                                          "tieout_after", *keys)} for r in results],
+        "totals": {k: sum(r[k] for r in results) for k in keys},
+        "backup_created": bool(backup and backup.is_file()),
+        "backup_path": str(backup) if backup else None,
+    }
