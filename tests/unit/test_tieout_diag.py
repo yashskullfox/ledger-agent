@@ -228,7 +228,6 @@ def test_line_shape_amount_forms():
 
 
 def test_reparse_tie_bool(monkeypatch):
-    import ledger_agent.core.parsers  # noqa: F401
     from ledger_agent.core.parsers.registry import ParserRegistry
     cls = ParserRegistry.get("bank_x4_checking")
     lines = ["Beginning Balance on Jun 1 $100.00", "Ending Balance on Jun 30 $70.00",  # redaction: allow
@@ -239,7 +238,6 @@ def test_reparse_tie_bool(monkeypatch):
 
 
 def _cls():
-    import ledger_agent.core.parsers  # noqa: F401
     from ledger_agent.core.parsers.registry import ParserRegistry
     return ParserRegistry.get("bank_x4_checking")
 

@@ -208,7 +208,7 @@ def test_allowlist_accepts_new_lines(db):
     spec.loader.exec_module(gc)
     lines = ["kept (would demote to review): 3", "kept-demote 5040->9999: 3",
              "skipped split: not available (schema cannot tell person-coded from "
-             "parser-coded rows)",
+             + "parser-coded rows)",
              "audit after: status=warn transfer_matching=pass unmatched_legs=8"]
     kept, dropped = gc._allow(lines, gc.RECLASSIFY_ALLOW)
     assert kept == lines and dropped == 0
