@@ -160,6 +160,44 @@ def check_unknown_codes(conn, txns) -> CheckResult:
     )
 
 
+def same_account_reversals(legs) -> list[tuple]:
+    """C-27/C-28: (out, in) pairs within one account among ``legs`` (unpaired transfer legs).
+
+    Both flagged ``is_transfer``, opposite amounts, at most ``MATCH_WINDOW_DAYS`` apart.
+    First each-other's-only-candidate pairs (``resolved_by`` "unique"), then the rest
+    greedily by smallest date gap, earliest date, lowest id ("nearest_date").  Read-only.
+    """
+    from ledger_agent.core.intelligence.reconciler import MATCH_WINDOW_DAYS
+
+    class Reversal(tuple):
+        resolved_by = "unique"
+
+    legs = [t for t in legs if t.is_transfer and t.account_id and t.amount]
+    candidates = [
+        [j for j, b in enumerate(legs)
+         if b.account_id == a.account_id and b.amount == -a.amount
+         and abs((b.date - a.date).days) <= MATCH_WINDOW_DAYS]
+        for a in legs
+    ]
+    pairs = [
+        Reversal((a, legs[c[0]])) for i, (a, c) in enumerate(zip(legs, candidates))
+        if a.amount < 0 and len(c) == 1 and candidates[c[0]] == [i]
+    ]
+    used = {t.id for pair in pairs for t in pair}
+    remaining = sorted(
+        ((a, legs[j]) for a, c in zip(legs, candidates) if a.amount < 0 for j in c),
+        key=lambda p: (abs((p[1].date - p[0].date).days), min(p[0].date, p[1].date),
+                       sorted((p[0].id, p[1].id))),
+    )
+    for out, inc in remaining:
+        if out.id not in used and inc.id not in used:
+            pair = Reversal((out, inc))
+            pair.resolved_by = "nearest_date"
+            pairs.append(pair)
+            used.update((out.id, inc.id))
+    return pairs
+
+
 def check_transfer_matching(txns) -> CheckResult:
     """Pair internal-transfer legs with ``reconciler.reconcile``.
 
@@ -167,7 +205,8 @@ def check_transfer_matching(txns) -> CheckResult:
     ``ReconciliationMatch(outgoing, incoming, delta_days)`` NamedTuple.  Since R-03
     it is pure (no mutation, already-``is_reconciled`` legs are still paired) and
     never pairs two legs in the same account — such legs come back unmatched.  The
-    same-account guard below is kept as a defensive check.
+    same-account guard below is kept as a defensive check.  C-27: unmatched legs that
+    reverse each other within one account are reported apart and do not warn.
     """
     from ledger_agent.core.intelligence.reconciler import reconcile
     from ledger_agent.core.models import TransactionType
@@ -181,6 +220,9 @@ def check_transfer_matching(txns) -> CheckResult:
         1 for t in transfers
         if t.transaction_type not in (TransactionType.TRANSFER_IN, TransactionType.TRANSFER_OUT)
     )
+    reversals = same_account_reversals(unmatched)
+    reversed_ids = {t.id for pair in reversals for t in pair}
+    unmatched = [t for t in unmatched if t.id not in reversed_ids]
     same_acct = [
         m for m in matched
         if m.outgoing.account_id and m.outgoing.account_id == m.incoming.account_id
@@ -194,6 +236,13 @@ def check_transfer_matching(txns) -> CheckResult:
          "period": m.outgoing.statement_period, "out_date": str(m.outgoing.date),
          "in_date": str(m.incoming.date), "amount": str(abs(m.outgoing.amount))}
         for m in same_acct
+    ] + [
+        {"kind": "same_account_reversal", "account_id": out.account_id,
+         "period": out.statement_period, "out_date": str(out.date),
+         "in_date": str(inc.date), "amount": str(abs(out.amount)),
+         "resolved_by": pair.resolved_by}
+        for pair in reversals
+        for out, inc in [pair]
     ]
     status = "warn" if unmatched or same_acct else "pass"
     return CheckResult(
@@ -203,6 +252,8 @@ def check_transfer_matching(txns) -> CheckResult:
         "(unmatched legs may be third-party payments mis-flagged as internal transfers, "
         "or the other account's statement is missing)."
         + (f" {len(same_acct)} pair(s) matched within the same account." if same_acct else "")
+        + (f" {len(reversals)} same-account reversal pair(s), netting to zero."
+           if reversals else "")
         + (f" {untyped} transfer-flagged leg(s) not typed transfer_in/out were not paired."
            if untyped else ""),
         details,
@@ -349,7 +400,7 @@ def check_income_consistency(
     )
 
 
-def check_equity_rollforward(components: tuple) -> CheckResult:
+def check_equity_rollforward(components: tuple, uncounted: list = ()) -> CheckResult:
     """R-04: prior year-end equity + NI + contributions (3010) - distributions (3040)
     must equal year-end equity (A - L).  Reports the UNEXPLAINED amount.
 
@@ -360,20 +411,45 @@ def check_equity_rollforward(components: tuple) -> CheckResult:
 
     ``components`` is ``api._equity_rollforward_components(fiscal_year, bs)``'s result
     ``(comp, reason)``; the caller computes it, so this module never imports api.
+    R-20: ``uncounted`` is ``api._equity_uncounted_by_class``'s result; it is reported
+    only when the check warns.
     """
     comp, reason = components
     if comp is None:
         return CheckResult("equity_rollforward", "not_applicable", reason)
     un = comp["unexplained"]
     ok = abs(un) <= Decimal("1.00")
-    return CheckResult(
-        "equity_rollforward", "pass" if ok else "warn",
+    summary = (
         "Opening equity + net income + contributions - distributions "
         f"+ unrealised market movement ({comp['unrealised_method']}) "
         + ("agrees with" if ok else "does NOT agree with")
-        + f" closing equity (unexplained {un}).",
-        [{k: str(v) for k, v in comp.items()}],
+        + f" closing equity (unexplained {un})."
     )
+    details = [{k: str(v) for k, v in comp.items()}]
+    if not ok:
+        total = sum((amount for _, _, amount in uncounted), Decimal("0"))
+        details[0]["explained_by_uncounted"] = abs(un - total) <= Decimal("1.00")
+        details += [{"kind": "uncounted", "class": c, "rows": n, "amount": str(amount)}
+                    for c, n, amount in uncounted]
+        summary += _uncounted_suffix({c: n for c, n, _ in uncounted})
+    return CheckResult("equity_rollforward", "pass" if ok else "warn", summary, details)
+
+
+def _uncounted_suffix(rows: dict) -> str:
+    groups = (
+        ("unpaired transfer legs", ("transfer_unpaired",)),
+        ("same-account reversal legs (net to zero)", ("transfer_reversal",)),
+        ("owner-draw candidate rows", ("owner_draw_candidate",)),
+        ("balance-sheet-coded rows", ("1xxx", "2xxx")),
+        ("suspense rows", ("9999",)),
+        ("other rows", ("other",)),
+    )
+    counts = [(sum(rows.get(c, 0) for c in classes), label) for label, classes in groups]
+    parts = ", ".join(f"{n} {label}" for n, label in counts if n)
+    if not parts:
+        return ""
+    return (f" Rows not counted, of which: {parts}; review them as partner "
+            "contributions/distributions or transfers to accounts not imported.")
 
 
 def run_self_audit(fiscal_year: int, core) -> AuditReport:
@@ -410,7 +486,8 @@ def run_self_audit(fiscal_year: int, core) -> AuditReport:
     _ws = sum(disallowed_by_term(entity_id=entity.id, fiscal_year=fiscal_year), Decimal("0"))
     report.checks.append(check_income_consistency(bs, f1065, wash_sale_disallowed=_ws))
     eq_components = core._equity_rollforward_components(fiscal_year, bs)
-    report.checks.append(check_equity_rollforward(eq_components))
+    uncounted = core._equity_uncounted_by_class(fiscal_year)
+    report.checks.append(check_equity_rollforward(eq_components, uncounted))
 
     worst = max((_RANK[c.status] for c in report.checks), default=0)
     report.status = {0: "pass", 1: "warn", 2: "fail"}[worst]

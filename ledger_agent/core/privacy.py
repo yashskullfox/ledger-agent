@@ -70,6 +70,8 @@ may leave the host:
                     Precedence: card, SSN, ZIP+4, phone, IBAN, … run first; on an
                     identical span their token wins, and a longer match from any
                     detector is replaced before a shorter one.
+    brokerage form  2-3 digits, 6 digits and an optional 1-2 digit suffix joined by
+                    hyphens, optionally led by a letter (BROKERAGE_ACCOUNT_RE, C-29).
     Scopes          Both detectors run in every egress scope (openai, gemini,
                     anthropic, openai_compatible, ollama, ai_classification,
                     ai_context, mcp_response, unknown scopes), in memory_file
@@ -324,6 +326,12 @@ ACCOUNT_REF_RE = re.compile(
     ACCOUNT_MARKER_PATTERN + r"(\d{4})(?!\d|-\d)",
     re.IGNORECASE | re.VERBOSE,
 )
+
+# C-29: brokerage account numbers printed as 2-3 digits, 6 digits and an optional
+# 1-2 digit suffix, optionally led by one letter (shape 99-999999-9). The groups are
+# too short for _DIGIT_RUN_RE, so they need their own pattern. Shared with owner_draws.
+BROKERAGE_ACCOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9-])[A-Za-z]?(\d{2,3}-\d{6})(-\d{1,2})?(?![A-Za-z0-9]|-\d)")
 
 # Privacy-only extra markers (the firewall may be broader than owner_draws,
 # never narrower): bullet masks, "card/checking/savings ending 1234",
@@ -664,7 +672,12 @@ def _bare_digit_runs(text: str) -> list[tuple[str, str]]:
 
 def _detect_digit_runs(text: str) -> list[tuple[str, str]]:
     """Bare 8+ digit runs (optionally grouped) without an account keyword."""
-    return [(raw, _stable_token("ACCT", digits)) for raw, digits in _bare_digit_runs(text)]
+    hits = [(raw, _stable_token("ACCT", digits)) for raw, digits in _bare_digit_runs(text)]
+    hits += [
+        (m.group(0), _stable_token("ACCT", re.sub(r"\D", "", m.group(0))))
+        for m in BROKERAGE_ACCOUNT_RE.finditer(text)
+    ]
+    return hits
 
 
 def contains_account_reference(text: str) -> str | None:
@@ -673,7 +686,7 @@ def contains_account_reference(text: str) -> str | None:
     ``"account_reference"`` for a marker + 4-digit form, ``"digit_run"`` for a
     bare 8+ digit run.  Never returns the matched value.
     """
-    if _MASKED_REF_RE.search(text):
+    if _MASKED_REF_RE.search(text) or BROKERAGE_ACCOUNT_RE.search(text):
         return "account_reference"
     if _bare_digit_runs(text):
         return "digit_run"

@@ -538,6 +538,71 @@ class TestConfirmPassUnit:
         assert _get(cand.id).is_transfer is False
 
 
+class TestOppositeLegPairing:
+    """C-25: the unflagged opposite leg of an unpaired internal transfer."""
+
+    @pytest.fixture
+    def three_accounts(self, db):
+        _entity("ent-a", "ENTITY_A")
+        for acct_id, last4 in (("chk", "1111"), ("card", "2222"), ("sav", "3333")):
+            _account(acct_id, "ent-a", last4)
+
+    def _card_payment(self):
+        return _insert("card", "PAYMENT THANK YOU", "300", 10, code="9000", is_transfer=True)
+
+    @pytest.mark.parametrize("code", ["", SUSPENSE])
+    def test_checking_out_pairs_with_card_in(self, three_accounts, code):
+        card = self._card_payment()
+        out = _insert("chk", "SYNTH CARD EPAY", "-300", 9, code=code,
+                      ttype=TransactionType.DEBIT)
+        assert api._confirm_transfer_candidates("ent-a") == 1
+        got = _get(out.id)
+        assert got.coa_code == "9000" and got.is_transfer is True
+        assert got.transaction_type == TransactionType.TRANSFER_OUT
+        assert _get(card.id).is_transfer is True
+        assert api._confirm_transfer_candidates("ent-a") == 0  # idempotent
+
+        from ledger_agent.core.accounting.self_audit import check_transfer_matching
+        assert check_transfer_matching([_get(card.id), got]).status == "pass"
+
+    def test_two_candidates_left_alone(self, three_accounts):
+        self._card_payment()
+        a = _insert("chk", "SYNTH PAY A", "-300", 9, code=SUSPENSE)
+        b = _insert("sav", "SYNTH PAY B", "-300", 11, code=SUSPENSE)
+        assert api._confirm_transfer_candidates("ent-a") == 0
+        assert not _get(a.id).is_transfer and not _get(b.id).is_transfer
+
+    def test_one_leg_claimed_twice_left_alone(self, three_accounts):
+        self._card_payment()
+        _insert("sav", "PAYMENT THANK YOU 2", "300", 10, code="9000", is_transfer=True)
+        out = _insert("chk", "SYNTH PAY", "-300", 10, code=SUSPENSE)
+        assert api._confirm_transfer_candidates("ent-a") == 0
+        assert not _get(out.id).is_transfer
+
+    def test_other_entity_left_alone(self, three_accounts):
+        _entity("ent-b", "ENTITY_B")
+        _account("other", "ent-b", "4444")
+        self._card_payment()
+        out = _insert("other", "SYNTH PAY", "-300", 10, code=SUSPENSE)
+        assert api._confirm_transfer_candidates("ent-a") == 0
+        assert api._confirm_transfer_candidates("ent-b") == 0
+        assert not _get(out.id).is_transfer
+
+    def test_specific_expense_code_kept_and_not_flagged(self, three_accounts):
+        self._card_payment()
+        out = _insert("chk", "SYNTH VENDOR", "-300", 10, code="5999")
+        assert api._confirm_transfer_candidates("ent-a") == 0
+        got = _get(out.id)
+        assert got.coa_code == "5999" and got.is_transfer is False
+
+    def test_liability_code_kept_and_flagged(self, three_accounts):
+        self._card_payment()
+        out = _insert("chk", "SYNTH CARD PAY", "-300", 10, code="2100")
+        assert api._confirm_transfer_candidates("ent-a") == 1
+        got = _get(out.id)
+        assert got.coa_code == "2100" and got.is_transfer is True
+
+
 _PASS_NAMES = {"_confirm_transfer_candidates", "confirm_transfer_candidates"}
 
 # (file relative to the repo root, enclosing function) of every allowed call site.

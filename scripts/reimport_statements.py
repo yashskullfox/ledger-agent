@@ -56,6 +56,14 @@ def format_report(res: dict) -> str:
     return "\n".join(lines)
 
 
+def format_trade_terms(res: dict) -> str:
+    """C-26 counts; kept out of ``format_report``, whose lines goal_check allow-lists."""
+    line = f"trade_terms_refreshed={res['totals']['trade_terms_refreshed']}"
+    if not res["applied"]:
+        line += f" trade_term_unknown_after={res['trade_term_unknown_after']}"
+    return line
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="R-15: replace stored parses of named statements.")
     ap.add_argument("--db", type=Path, required=True, help="SQLite DB (never defaulted).")
@@ -77,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         logging.disable(prev)
     print(format_report(res))
+    print(format_trade_terms(res))
     return 0
 
 

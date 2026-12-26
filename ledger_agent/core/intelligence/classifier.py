@@ -36,6 +36,7 @@ from ledger_agent.core.config import AUTO_CLASSIFY_THRESHOLD, LOCAL_CONFIDENCE_T
 from ledger_agent.core.database import COARepo, TransactionRepo
 from ledger_agent.core.intelligence import owner_draws
 from ledger_agent.core.intelligence.memory import get_memory
+from ledger_agent.core.intelligence.rules import loader as rule_loader
 from ledger_agent.core.intelligence.rules.loader import route_tax_payment as classify_tax_payment
 from ledger_agent.core.logging_setup import get_logger
 from ledger_agent.core.models import COAEntry, Transaction
@@ -46,7 +47,7 @@ UNCLASSIFIED_CODE = "9999"
 _TAX_TAGS = frozenset({PTET_TAG, AMBIGUOUS_TAX_TAG})
 UNCLASSIFIED_NAME = "Unclassified – Review Required"
 
-CLASSIFIER_VERSION = "1.1"
+CLASSIFIER_VERSION = "1.3"
 
 # C-03: a bank row whose wording names a money-movement rail (ZELLE / WIRE /
 # TRANSFER) but carries no own-account cue.  The parser emits it with
@@ -121,6 +122,28 @@ _OWNER_DRAW_TEXT_RE = re.compile(
 _KEYWORD_COA_TYPES = frozenset({"revenue", "expense"})
 
 
+# D14: a payroll provider's tax debit is a payroll-tax deposit (5040), not wages.
+# The bank memo often names only the vendor ("INTUIT ... TAX"), without "PAYROLL".
+_TAX_IMPOUND_PROVIDERS = (
+    "ADP", "GUSTO", "PAYCHEX", "JUSTWORKS", "RIPPLING", "TRINET", "INTUIT", "QUICKBOOKS",
+)
+
+
+def _is_provider_tax_debit(description: str) -> bool:
+    """A payroll-provider name plus a D3 tax word (any active locale).
+
+    "TurboTax" is tax software the entity buys, not a deposit.  Callers apply this only
+    after the D3 route, so PTET / 1040-ES / federal-marker memos are already decided.
+    """
+    if not rule_loader.matches_keyword(description, _TAX_IMPOUND_PROVIDERS):
+        return False
+    if rule_loader.matches_keyword(description, ("TURBO TAX", "TURBOTAX")):
+        return False
+    folded = rule_loader.fold_accents(description)
+    return any(c.tax_word.search(folded if c.fold else description)
+               for c in rule_loader._tax_cues())
+
+
 def _is_balance_sheet_code(code: str | None) -> bool:
     """C-11: asset (1xxx) or liability (2xxx) code."""
     return bool(code) and str(code)[:1] in ("1", "2")
@@ -188,7 +211,9 @@ def classify_transaction(
     # C-04 / D2: an outflow to an owner's own account (last-4 listed in the private
     # config) is an owner draw (3040), not a transfer. Deliberately not remembered:
     # fuzzy memory would spread the code to transfers to other accounts.
-    if owner_draws.is_listed_owner_draw(txn):
+    # C-29 / D15: an inflow from such an account is a capital contribution (3010).
+    if (owner_draws.is_listed_owner_draw(txn)
+            or owner_draws.is_listed_owner_contribution(txn)):
         owner_draws.apply_owner_draw_rule(txn)
         return txn
 
@@ -233,6 +258,11 @@ def classify_transaction(
             txn.tags = [*(txn.tags or []), tax_route.tag]
         if tax_route.code != UNCLASSIFIED_CODE:
             memory.remember(txn.description, txn.coa_code, txn.coa_name, False, amount=amt)
+        return txn
+
+    # D14: not remembered; fuzzy memory would spread 5040 to the vendor's other debits.
+    if amt < 0 and _is_provider_tax_debit(txn.description):
+        txn.coa_code, txn.coa_name = "5040", "Payroll Tax Expense"
         return txn
 
     estimated_tax_terms = (
@@ -418,7 +448,7 @@ def classify_batch(
         if reset_transfer:
             if not (txn.id and new_code):
                 continue
-            flag = False if owner_rule == "draw" else (
+            flag = False if owner_rule in ("draw", "contribution") else (
                 bool(txn.is_transfer) or txn.coa_code == "9000")
             if (new_code == prior_code and flag == old_flag and txn.tags == old_tags
                     and txn.transaction_type == old_type):
@@ -442,8 +472,8 @@ def classify_batch(
 
         # R-65 / ARCH-27: persist with classifier metadata
         if txn.id and new_code:
-            if owner_rule == "draw":
-                xfer_flag: bool | None = False  # a draw leaves the entity: clear the flag
+            if owner_rule in ("draw", "contribution"):
+                xfer_flag: bool | None = False  # crosses the entity boundary: clear the flag
             else:
                 xfer_flag = True if txn.is_transfer else None  # add-only otherwise
             TransactionRepo.update_coa_with_meta(
