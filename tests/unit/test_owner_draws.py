@@ -123,12 +123,21 @@ def test_rule_listed_draw_recoded_to_3040(listed):
     assert TAG not in txn.tags
 
 
-def test_rule_inflow_from_listed_account_untouched(listed):
+def test_rule_inflow_from_listed_account_is_contribution(listed):
     txn = _out("Transfer from acct x0000", amount="500",
                ttype=TransactionType.TRANSFER_IN)
+    for _ in range(2):  # idempotent
+        assert owner_draws.apply_owner_draw_rule(txn, own_last4=set()) == "contribution"
+        assert txn.coa_code == "3010"
+        assert txn.is_transfer is False
+        assert txn.transaction_type == TransactionType.CREDIT
+
+
+def test_rule_dividend_naming_listed_account_untouched(listed):
+    txn = _out("Dividend acct x0000", amount="5", code="4030", is_transfer=False,
+               ttype=TransactionType.DIVIDEND)
     assert owner_draws.apply_owner_draw_rule(txn, own_last4=set()) is None
-    assert txn.coa_code == "9000"
-    assert txn.is_transfer is True
+    assert txn.coa_code == "4030"
 
 
 def test_rule_entity_to_entity_stays_9000(listed):

@@ -546,6 +546,18 @@ def confirm_transfer_candidates(entity_id: str) -> int:
 
 
 def _confirm_transfer_candidates(entity_id: str) -> int:
+    """Candidate promotion (C-03), then same-entity opposite-leg pairing (C-25).
+
+    Returns the number of rows newly flagged as internal transfers.
+    """
+    from ledger_agent.core.database import AccountRepo
+
+    account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+    promoted = _promote_transfer_candidates(account_ids)
+    return promoted + _pair_opposite_legs(account_ids)
+
+
+def _promote_transfer_candidates(account_ids: list[str]) -> int:
     """C-03: promote ``transfer_candidate`` rows that have an opposite leg.
 
     Parsers emit generic ZELLE / WIRE / TRANSFER rows without an own-account cue as
@@ -560,22 +572,24 @@ def _confirm_transfer_candidates(entity_id: str) -> int:
 
     Each matched candidate becomes 9000 / ``is_transfer=True`` (and loses any
     ``owner_draw_candidate`` tag: it stayed inside the entity).  Unmatched candidates
-    keep the classifier's result.  Rows coded 3040 (owner draw / distribution) are
-    never promoted.  Idempotent: a promoted row is an internal transfer on the next
+    keep the classifier's result.  Rows coded 3040 (owner draw / distribution) and
+    contributions from a listed owner account are never promoted.  Idempotent: a promoted row is an internal transfer on the next
     run and is paired in step 1.  Returns the number of rows promoted.
     """
     from dataclasses import replace
 
-    from ledger_agent.core.database import AccountRepo, TransactionRepo
+    from ledger_agent.core.database import TransactionRepo
     from ledger_agent.core.intelligence.classifier import (
         CLASSIFIER_VERSION,
         TRANSFER_CANDIDATE_TAG,
     )
-    from ledger_agent.core.intelligence.owner_draws import OWNER_DRAW_CANDIDATE_TAG
+    from ledger_agent.core.intelligence.owner_draws import (
+        OWNER_DRAW_CANDIDATE_TAG,
+        is_listed_owner_contribution,
+    )
     from ledger_agent.core.intelligence.reconciler import reconcile
     from ledger_agent.core.models import TransactionType
 
-    account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
     rows = TransactionRepo.list_transfer_legs(account_ids, TRANSFER_CANDIDATE_TAG)
     if not rows:
         return 0
@@ -590,6 +604,7 @@ def _confirm_transfer_candidates(entity_id: str) -> int:
     candidates = [
         _as_leg(t) for t in rows
         if not t.is_transfer and t.coa_code != "3040"
+        and not is_listed_owner_contribution(t)
         and TRANSFER_CANDIDATE_TAG in (t.tags or [])
     ]
     if not candidates:
@@ -616,6 +631,91 @@ def _confirm_transfer_candidates(entity_id: str) -> int:
                 )
             promoted += 1
     return promoted
+
+
+def _pair_opposite_legs(account_ids: list[str]) -> int:
+    """C-25: flag the unflagged opposite leg of a still-unpaired internal transfer.
+
+    Example: a card payment flagged on the card account whose checking outflow is
+    not.  The other leg must be in another account of the same entity (the caller
+    passes one entity's accounts), carry the opposite amount and sit within
+    ``MATCH_WINDOW_DAYS``; the match must be unique in both directions.
+
+    Never demotes a code: an unclassified or 9000 row becomes 9000; a row coded to
+    an asset / liability account keeps its code and only gets the flag; a row with
+    any other code is left untouched (flagging it would drop it from the P&L).
+    Both legs of a new pair are retyped transfer_out / transfer_in, the only types
+    ``reconcile`` pairs.  Idempotent.  Returns the rows newly flagged.
+    """
+    from dataclasses import replace
+
+    from ledger_agent.core.accounting.withholding import AMBIGUOUS_TAX_TAG, PTET_TAG
+    from ledger_agent.core.database import TransactionRepo, get_conn
+    from ledger_agent.core.intelligence.classifier import CLASSIFIER_VERSION
+    from ledger_agent.core.intelligence.owner_draws import OWNER_DRAW_CANDIDATE_TAG
+    from ledger_agent.core.intelligence.reconciler import MATCH_WINDOW_DAYS, reconcile
+    from ledger_agent.core.models import TransactionType
+
+    if not account_ids:
+        return 0
+    ph = ",".join("?" for _ in account_ids)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM transactions WHERE account_id IN ({ph}) ORDER BY date, id",
+            list(account_ids),
+        ).fetchall()
+    movement = (TransactionType.DEBIT, TransactionType.CREDIT,
+                TransactionType.TRANSFER_IN, TransactionType.TRANSFER_OUT)
+    txns = [
+        t for t in (TransactionRepo._row_to_model(r) for r in rows)
+        if t.transaction_type in movement and t.amount != 0
+    ]
+
+    def _kind(t):
+        return TransactionType.TRANSFER_OUT if t.amount < 0 else TransactionType.TRANSFER_IN
+
+    def _opposite(a, b) -> bool:
+        return (a.account_id != b.account_id and a.amount == -b.amount
+                and abs((a.date - b.date).days) <= MATCH_WINDOW_DAYS)
+
+    def _retype(t) -> None:
+        with get_conn() as conn:
+            conn.execute("UPDATE transactions SET transaction_type=? WHERE id=?",
+                         (_kind(t).value, t.id))
+
+    flagged = [replace(t, transaction_type=_kind(t)) for t in txns if t.is_transfer]
+    others = [
+        t for t in txns
+        if not t.is_transfer and not {PTET_TAG, AMBIGUOUS_TAX_TAG}.intersection(t.tags or [])
+    ]
+    if not any(_opposite(f, t) for f in flagged for t in others):
+        return 0
+    _, unpaired = reconcile(flagged)  # a leg that has its partner never takes another
+    newly_flagged = 0
+    for anchor in unpaired:
+        found = [t for t in others if _opposite(anchor, t)]
+        if len(found) != 1 or sum(_opposite(u, found[0]) for u in unpaired) != 1:
+            continue  # none, or ambiguous: leave for a person
+        leg = found[0]
+        code = leg.coa_code or ""
+        if code in ("", *_REVIEW_CODES):
+            TransactionRepo.update_coa_with_meta(
+                leg.id, "9000", "Inter-Account Transfer",
+                CLASSIFIER_VERSION, 1.0, is_transfer=True,
+            )
+        elif code[:1] in ("1", "2"):
+            with get_conn() as conn:
+                conn.execute("UPDATE transactions SET is_transfer=1 WHERE id=?", (leg.id,))
+        else:
+            continue
+        if OWNER_DRAW_CANDIDATE_TAG in (leg.tags or []):
+            TransactionRepo.set_tags(
+                leg.id, [tag for tag in leg.tags if tag != OWNER_DRAW_CANDIDATE_TAG]
+            )
+        _retype(anchor)
+        _retype(leg)
+        newly_flagged += 1
+    return newly_flagged
 
 
 def generate_balance_sheet(fiscal_year: int, period: str | None = None):
@@ -959,6 +1059,53 @@ def _equity_rollforward_components(fiscal_year: int, bs=None):
         "unrealised_method": method, "expected_closing": expected,
         "closing_equity": closing, "unexplained": (closing - expected).quantize(cent),
     }, ""
+
+
+def _equity_uncounted_by_class(fiscal_year: int) -> list[tuple[str, int, Decimal]]:
+    """R-20: (class, rows, signed sum) of the year's rows that feed no roll-forward component.
+
+    Counted rows are 3010 / 3040 and non-transfer 4xxx / 5xxx.  Transfer legs that have
+    their opposite leg in another account net to zero and are left out; same-account
+    reversals (C-27) are their own class.  Only non-empty classes.  Read-only.
+    """
+    from dataclasses import replace
+
+    from ledger_agent.core.accounting.self_audit import same_account_reversals
+    from ledger_agent.core.database import AccountRepo
+    from ledger_agent.core.intelligence.owner_draws import OWNER_DRAW_CANDIDATE_TAG
+    from ledger_agent.core.intelligence.reconciler import matched_leg_ids, reconcile
+    from ledger_agent.core.models import TransactionType
+
+    entity, _periods = _entity_and_periods(fiscal_year)
+    account_ids = {a.id for a in AccountRepo.list_for_entity(entity.id)}
+    txns = _transactions_for_year(fiscal_year)
+    # reconcile pairs by type; type each transfer leg by its sign (copies only).
+    legs = [replace(t, transaction_type=TransactionType.TRANSFER_OUT if t.amount < 0
+                    else TransactionType.TRANSFER_IN) for t in txns if t.is_transfer]
+    paired = set(matched_leg_ids(reconcile(legs)[0]))
+    reversed_ids = {t.id for pair in same_account_reversals(
+        [t for t in legs if t.id not in paired]) for t in pair}
+
+    classes = ("transfer_unpaired", "transfer_reversal", "owner_draw_candidate", "1xxx", "2xxx", "9999", "other")
+    amounts: dict[str, list[Decimal]] = {c: [] for c in classes}
+    for t in txns:
+        code = t.coa_code or ""
+        if (t.account_id not in account_ids or code in ("3010", "3040")
+                or (not t.is_transfer and code.startswith(("4", "5")))):
+            continue
+        if t.is_transfer:
+            if t.id in paired:
+                continue
+            name = "transfer_reversal" if t.id in reversed_ids else "transfer_unpaired"
+        elif OWNER_DRAW_CANDIDATE_TAG in (t.tags or []):
+            name = "owner_draw_candidate"
+        elif code == "9999":
+            name = code
+        else:
+            name = {"1": "1xxx", "2": "2xxx"}.get(code[:1], "other")
+        amounts[name].append(Decimal(str(t.amount)))
+    cent = Decimal("0.01")
+    return [(c, len(a), sum(a, Decimal("0")).quantize(cent)) for c, a in amounts.items() if a]
 
 
 def _unrealised_market_movement(
@@ -1978,6 +2125,7 @@ def reclassify_existing(
 
 _REIMPORT_KEEP_COLS = ("coa_code", "coa_name", "classifier_version", "confidence",
                        "classification_lock_at", "is_transfer", "tags", "notes")
+_TRADE_TERM_TAGS = ("short", "long", "term_unknown")
 
 
 def _norm_desc(text: str) -> str:
@@ -2031,7 +2179,8 @@ def _reimport_one(stmt, pdf_name: str) -> dict:
     out = {"status": "ok", "removed": 0, "added": 0, "codes_restored": 0,
            "unmatched_old": 0, "unmatched_new": 0, "tieout_after": None, "entity": None,
            "year": None, "codes_restored_fallback": 0, "lost_specific": 0,
-           "tieout_before": None, "parser": str(stmt.parser_id or "unknown"),
+           "tieout_before": None, "trade_terms_refreshed": 0,
+           "parser": str(stmt.parser_id or "unknown"),
            "period": str(stmt.statement_period or "unknown")}
     acct = AccountRepo.find(stmt.institution, stmt.account_number_masked or "****")
     period = stmt.statement_period
@@ -2080,13 +2229,25 @@ def _reimport_one(stmt, pdf_name: str) -> dict:
     counts = {"exact": 0, "fallback": 0}
     with get_conn() as conn:
         new_rows = conn.execute(
-            "SELECT id, date, description, amount, coa_code FROM transactions"
+            "SELECT id, date, description, amount, coa_code, tags FROM transactions"
             " WHERE account_id=? AND statement_period=? ORDER BY id", (acct.id, period)
         ).fetchall()
 
         def _apply(old, n, kind):
             old_code = old["coa_code"] or ""
             new_code = n["coa_code"] or ""
+            new_tags = json.loads(n["tags"] or "[]")
+            # C-26: the parser owns a realised trade's code and term unless a person locked it
+            if "realised" in new_tags and not old["classification_lock_at"]:
+                old_tags = json.loads(old["tags"] or "[]")
+                tags = new_tags + [t for t in old_tags
+                                   if t not in new_tags and t not in _TRADE_TERM_TAGS]
+                conn.execute(
+                    "UPDATE transactions SET tags=?, notes=?, is_transfer=? WHERE id=?",
+                    (json.dumps(tags), old["notes"], old["is_transfer"], n["id"]))
+                if old_code != new_code or (set(old_tags) ^ set(new_tags)) & set(_TRADE_TERM_TAGS):
+                    out["trade_terms_refreshed"] += 1
+                return
             # never demote: an old review/empty code never overwrites a new specific one
             if old_code and (old_code not in review or new_code in review):
                 if old_code != new_code:
@@ -2218,6 +2379,7 @@ def reimport_statements(
                                         "unmatched_new": 0, "tieout_after": None,
                                         "tieout_before": None, "lost_specific": 0,
                                         "codes_restored_fallback": 0,
+                                        "trade_terms_refreshed": 0,
                                         "parser": "unknown", "period": "unknown"})
                         continue
                     res = _reimport_one(stmt, name)
@@ -2226,6 +2388,11 @@ def reimport_statements(
                     results.append(res)
                 if years:
                     post_import(sorted(years), years)
+                from ledger_agent.core.database import get_conn
+                with get_conn() as conn:
+                    term_unknown_after = conn.execute(
+                        "SELECT COUNT(*) FROM transactions WHERE tags LIKE ?",
+                        ('%"term_unknown"%',)).fetchone()[0]
             except Exception:
                 if backup is not None:
                     _sqlite_copy(backup, real)
@@ -2237,7 +2404,7 @@ def reimport_statements(
             else:
                 os.environ["FI_DB_PATH"] = prev_env
     keys = ("removed", "added", "codes_restored", "codes_restored_fallback",
-            "unmatched_old", "unmatched_new", "lost_specific")
+            "unmatched_old", "unmatched_new", "lost_specific", "trade_terms_refreshed")
     return {
         "applied": not dry_run,
         "statements": [{k: r[k] for k in ("status", "parser", "period", "tieout_before",
@@ -2245,4 +2412,5 @@ def reimport_statements(
         "totals": {k: sum(r[k] for r in results) for k in keys},
         "backup_created": bool(backup and backup.is_file()),
         "backup_path": str(backup) if backup else None,
+        "trade_term_unknown_after": term_unknown_after,
     }

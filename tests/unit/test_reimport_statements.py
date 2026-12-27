@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import logging
 import sqlite3
 from datetime import date
@@ -70,6 +71,7 @@ class _Fake:
     rows: list = []
     closing = "100"
     codes: dict = {}
+    tags: dict = {}
 
     @classmethod
     def can_parse(cls, text):
@@ -80,6 +82,7 @@ class _Fake:
                             account_number_masked="9999"), d, a, day) for d, a, day in self.rows]
         for t in txns:
             t.coa_code = self.codes.get(t.description, "")
+            t.tags = list(self.tags.get(t.description, []))
         return ParsedStatement(
             parser_id="fake_parser", statement_type=StatementType.BANK_CHECKING,
             institution="BANK_X", account_number_masked="9999", statement_period=PERIOD,
@@ -109,6 +112,7 @@ def world(db, tmp_path, monkeypatch):
                   ("New row", "0", 6)]
     _Fake.closing = "100"
     _Fake.codes = {}
+    _Fake.tags = {}
     monkeypatch.setattr(BaseStatementParser, "extract_text", staticmethod(lambda p: "x"))
     monkeypatch.setattr(ParserRegistry, "detect", classmethod(lambda c, t: _Fake))
     pdf = tmp_path / "stm" / "a.pdf"
@@ -265,3 +269,75 @@ def test_preview_reports_audit_after_on_temp_copy(world, monkeypatch):
     assert not re.search(r"\d+\.\d\d", audit[0])
     assert _sha(Path(db)) == before
     assert os.environ["FI_DB_PATH"] == str(db)
+
+
+def _trade_world(world, old_tags, new_code, new_tags, *, locked=False, new_row_tags=True):
+    """Give the stored "Deposit" row a short-term trade coding, re-import, return it."""
+    db, _acct, pdf = world
+    c = sqlite3.connect(db)
+    c.execute("UPDATE transactions SET coa_code='4010', tags=?, notes='n', is_transfer=1,"
+              " classification_lock_at=? WHERE description='Deposit'",
+              (json.dumps(old_tags), "2026-01-01" if locked else None))
+    c.commit()
+    c.close()
+    _Fake.codes = {"Deposit": new_code}
+    _Fake.tags = {"Deposit": new_tags} if new_row_tags else {}
+    return db, pdf
+
+
+def _deposit(db):
+    c = sqlite3.connect(db)
+    try:
+        code, tags, notes, xfer = c.execute(
+            "SELECT coa_code, tags, notes, is_transfer FROM transactions"
+            " WHERE description='Deposit'").fetchone()
+    finally:
+        c.close()
+    return code, set(json.loads(tags)), notes, xfer
+
+
+OLD_TAGS = ["short", "realised", "TICKER_SEC1", "term_unknown", "mine"]
+
+
+@pytest.mark.parametrize("new_code,term", [("4011", "long"), ("4010", "short")])
+def test_reimport_refreshes_trade_term(world, tmp_path, new_code, term):
+    db, pdf = _trade_world(world, OLD_TAGS, new_code, [term, "realised", "TICKER_SEC1"])
+    res = api.reimport_statements([pdf], dry_run=False, db_path=db, backup_dir=tmp_path / "bk")
+    assert _deposit(db) == (new_code, {term, "realised", "TICKER_SEC1", "mine"}, "n", 1)
+    assert res["totals"]["trade_terms_refreshed"] == 1
+    assert res["trade_term_unknown_after"] == 0
+    assert script.format_trade_terms({**res, "applied": False}) == (
+        "trade_terms_refreshed=1 trade_term_unknown_after=0")
+
+
+def test_reimport_keeps_locked_trade(world, tmp_path):
+    db, pdf = _trade_world(world, OLD_TAGS, "4011", ["long", "realised", "TICKER_SEC1"],
+                           locked=True)
+    res = api.reimport_statements([pdf], dry_run=False, db_path=db, backup_dir=tmp_path / "bk")
+    assert _deposit(db) == ("4010", set(OLD_TAGS), "n", 1)
+    assert res["totals"]["trade_terms_refreshed"] == 0
+    assert res["trade_term_unknown_after"] == 1
+
+
+def test_reimport_keeps_non_trade_row_coding(world, tmp_path):
+    db, pdf = _trade_world(world, ["mine"], "4011", [], new_row_tags=False)
+    res = api.reimport_statements([pdf], dry_run=False, db_path=db, backup_dir=tmp_path / "bk")
+    assert _deposit(db) == ("4010", {"mine"}, "n", 1)
+    assert res["totals"]["trade_terms_refreshed"] == 0
+
+
+def test_preview_chains_reclassify_dry_run(world, monkeypatch):
+    """The preview also dry-runs the owner's next step (reclassify) on the re-imported copy:
+    counts and an end-state line only, no code transitions, real DB untouched."""
+    import re
+
+    db, _acct, pdf = world
+    monkeypatch.setenv("FI_DB_PATH", str(db))
+    before = _sha(Path(db))
+    lines = gc._reimport_preview_lines(str(pdf.parent))
+    chained = [ln for ln in lines if " then reclassify: " in ln]
+    assert any(re.fullmatch(
+        r"reimport-preview: FY2025 then reclassify: end state: status=(?:pass|warn|fail) "
+        r"transfer_matching=\S+ unmatched_legs=\d+", ln) for ln in chained), chained
+    assert not any("->" in ln and "is_transfer" not in ln for ln in chained)
+    assert _sha(Path(db)) == before

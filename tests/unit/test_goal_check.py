@@ -15,7 +15,13 @@ from types import SimpleNamespace
 import pytest
 
 from ledger_agent.core import config as cfg
-from ledger_agent.core.database import AccountRepo, EntityRepo, TransactionRepo
+from ledger_agent.core.database import (
+    AccountRepo,
+    EntityRepo,
+    ImportRegistry,
+    TransactionRepo,
+    get_conn,
+)
 from ledger_agent.core.intelligence import memory as memory_mod
 from ledger_agent.core.models import Account, AccountType, Entity, Transaction, TransactionType
 
@@ -227,12 +233,11 @@ def test_tax_line_qtd_and_full_year():
 
 
 def test_coding_line_counts(seeded):
-    from ledger_agent.core.database import get_conn
     with get_conn() as conn:
         aid = conn.execute("SELECT account_id FROM transactions LIMIT 1").fetchone()[0]
     txs = []
     for i, code in enumerate(["5021", "5045", "4020", "5999", "9999", "", "4010", "5050",
-                              "5010"]):
+                              "5010", "5040"]):
         t = Transaction(account_id=aid, date=date(2025, 4, 1), description=f"row {i}",
                         amount=Decimal("-5"), transaction_type=TransactionType.DEBIT,
                         statement_period="2025-04")
@@ -243,8 +248,8 @@ def test_coding_line_counts(seeded):
             TransactionRepo.update_coa_with_meta(t.id, code, "n", "0.9", 0.0)
     line = gc._coding_line(2025)
     assert line == (
-        "FY2025 coding: transactions=10 transfers=1 trades=1 opex=1 payroll=1 taxes=1 "
-        "owner_draws=1 revenue=1 review=1 suspense=1 unclassified=1 auto_coded_pct=90")
+        "FY2025 coding: transactions=11 transfers=1 trades=1 opex=1 payroll=1 payroll_tax=1 "
+        "taxes=1 owner_draws=1 revenue=1 review=1 suspense=1 unclassified=1 auto_coded_pct=90")
     assert gc._coding_line(2030).startswith("FY2030 coding: transactions=0 ")
     assert not _NO_AMOUNT.search(line)
 
@@ -268,4 +273,175 @@ def test_default_main_prints_new_lines_without_amounts(db, monkeypatch, capsys):
     assert "FY2025 balance sheet: balances=True" in out
     assert "FY2025 tax: basis=full_year" in out
     assert "FY2025 coding: transactions=" in out
+    assert "FY2025 missing statements: " in out
     assert "9.99" not in out
+
+
+def test_named_diag_wiring(monkeypatch):
+    """--diag NAME YEAR: unknown names refused; lines outside the charset are dropped."""
+    import types
+
+    gc = _load()
+    assert gc._named_diag_lines("nope", 2026)[0].startswith("diag: unknown name")
+
+    def diagnose(db_path, fy, pdf_roots):
+        return [f"FY{fy} equity-diag: ok=True", "bad | line"]
+
+    monkeypatch.setattr(gc, "_load_script", lambda name: types.SimpleNamespace(diagnose=diagnose))
+    assert gc._named_diag_lines("equity", 2026) == ["FY2026 equity-diag: ok=True",
+                                                    "FY2026 equity-diag: dropped=1"]
+    assert "--diag" in gc._NEW_FLAGS
+
+
+# ---- G-05: missing-statement list --------------------------------------------------------
+def _account(entity_id, name, kind, masked, parser_id, months):
+    acct = Account(entity_id=entity_id, name=name, institution="BANK_X",
+                   account_type=kind, account_number_masked=masked)
+    AccountRepo.upsert(acct)
+    for m in months:
+        period = f"2025-{m:02d}"
+        TransactionRepo.bulk_insert([Transaction(
+            account_id=acct.id, date=date(2025, m, 1), description="Widget invoice",
+            amount=Decimal("-5"), transaction_type=TransactionType.DEBIT,
+            statement_period=period)])
+        ImportRegistry.record(f"{name}-{m}.pdf", parser_id, acct.id, period)
+
+
+def _entity():
+    ent = Entity(name="ENTITY_A", entity_type="llc", state="XX")
+    EntityRepo.upsert(ent)
+    return ent
+
+
+def test_gap_lines_list_and_limit(db):
+    from ledger_agent.core import api
+    ent = _entity()
+    _account(ent.id, "PARTNER_1 chk", AccountType.CHECKING, "1111", "bank_x_checking",
+             range(1, 7))
+    _account(ent.id, "PARTNER_2 sav", AccountType.SAVINGS, "2222", "bank_x_savings",
+             [1, 4, 6])
+    lines = gc._gap_lines(api, 2025)
+    assert lines == [
+        "FY2025 missing statements: account_type=savings parser=bank_x_savings "
+        "periods=2025-02,2025-03,2025-05",
+        "FY2025 tax: through_limited_by=savings 2025-02",
+    ]
+    text = "\n".join(lines)
+    assert not any(w in text for w in ("PARTNER", "ENTITY", "BANK_X", "1111", "2222", "Widget"))
+
+
+def test_gap_lines_none_when_complete(db):
+    from ledger_agent.core import api
+    ent = _entity()
+    _account(ent.id, "chk", AccountType.CHECKING, "1111", "bank_x_checking", range(1, 4))
+    assert gc._gap_lines(api, 2025) == ["FY2025 missing statements: none"]
+
+
+def test_gap_lines_january_missing_and_unsafe_values(db):
+    from ledger_agent.core import api
+    ent = _entity()
+    _account(ent.id, "a", AccountType.CHECKING, "1111", "bank_x_checking", [1, 2])
+    _account(ent.id, "b", AccountType.SAVINGS, "2222", "Jane Doe $9", [2])
+    # account b was open in an earlier year, so January 2025 is a gap
+    with get_conn() as conn:
+        aid = conn.execute("SELECT id FROM accounts WHERE name='b'").fetchone()[0]
+    TransactionRepo.bulk_insert([Transaction(
+        account_id=aid, date=date(2024, 12, 1), description="old", amount=Decimal("-1"),
+        transaction_type=TransactionType.DEBIT, statement_period="2024-12")])
+    assert gc._gap_lines(api, 2025) == [
+        "FY2025 missing statements: account_type=savings parser=? periods=2025-01",
+        "FY2025 tax: through_limited_by=savings 2025-01",
+    ]
+
+
+def test_gap_lines_unavailable(db):
+    from ledger_agent.core import api
+    assert gc._gap_lines(api, 2025) == ["FY2025 missing statements: unavailable (ValueError)"]
+    _entity()
+    assert gc._gap_lines(api, 2025) == ["FY2025 missing statements: unavailable (no data)"]
+
+
+def test_equity_lines_report_classes_not_amounts():
+    """R-20: the equity line carries class names and row counts only, never amounts."""
+    gc = _load()
+    warn = {"checks": [{"name": "equity_rollforward", "status": "warn", "details": [
+        {"unexplained": "-123.45", "explained_by_uncounted": True},
+        {"kind": "uncounted", "class": "transfer_unpaired", "rows": 2, "amount": "-123.45"},
+        {"kind": "uncounted", "class": "Bad Class!", "rows": 1, "amount": "1.00"},
+    ]}]}
+    (line,) = gc._equity_lines(warn, 2026)
+    assert line == "FY2026 equity: explained_by_uncounted=True classes=transfer_unpaired:2"
+    assert "123" not in line
+    passing = {"checks": [{"name": "equity_rollforward", "status": "pass",
+                           "details": [{"unexplained": "0"}]}]}
+    assert gc._equity_lines(passing, 2026) == []
+    assert gc._equity_lines({"checks": []}, 2026) == []
+
+
+def test_transfer_triage_flags_legs_near_a_missing_statement(seeded):
+    """An unmatched leg in a month where another own account has no statement is counted
+    apart (its other leg may be in the missing statement); counts only."""
+    from ledger_agent.core import api
+
+    gc = _load()
+    with get_conn() as conn:
+        ent_id = conn.execute("SELECT entity_id FROM accounts LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE transactions SET transaction_type='transfer_out'")
+    brk = Account(entity_id=ent_id, name="brk", institution="BROKER_Y",
+                  account_type=AccountType.BROKERAGE, account_number_masked="2222")
+    AccountRepo.upsert(brk)
+    rows = [Transaction(account_id=brk.id, date=date(2025, m, 10), description=f"div {m}",
+                        amount=Decimal("1"), transaction_type=TransactionType.CREDIT,
+                        statement_period=f"2025-{m:02d}") for m in (2, 4)]
+    TransactionRepo.bulk_insert(rows)  # brokerage has 2025-02 and 2025-04, not 2025-03
+    lines = gc._transfer_triage(api, 2025)
+    text = "\n".join(lines)
+    assert "FY2025 transfers: unmatched legs=1" in text
+    assert ("FY2025 transfers: no opposite leg, near a month another own account has no "
+            "statement: 1") in text
+    assert "50" not in text and "1111" not in text and "2222" not in text
+
+
+def test_transfer_triage_counts_same_account_reversals(seeded):
+    """C-27: a flagged same-account in/out pair is a reversal pair, not two unmatched legs;
+    the triage prints the audit's reversal count (counts only)."""
+    from ledger_agent.core import api
+
+    gc = _load()
+    with get_conn() as conn:
+        aid = conn.execute("SELECT account_id FROM transactions LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE transactions SET transaction_type='transfer_out'")
+    back = Transaction(account_id=aid, date=date(2025, 3, 3), description="returned",
+                       amount=Decimal("50"), transaction_type=TransactionType.TRANSFER_IN,
+                       statement_period="2025-03", is_transfer=True)
+    TransactionRepo.bulk_insert([back])
+    TransactionRepo.update_coa_with_meta(back.id, "9000", "Inter-Account Transfer", "0.9", 0.0,
+                                         is_transfer=True)
+    text = "\n".join(gc._transfer_triage(api, 2025))
+    # C-27: the audit reports the pair as a reversal, not as unmatched legs
+    assert "FY2025 transfers: unmatched legs=0" in text
+    assert "FY2025 transfers: same-account reversal pairs (C-27)=1" in text
+    assert "50" not in text
+
+
+def test_cash_coded_preview_counts_only(seeded, monkeypatch):
+    """--cash-coded: the D8 / C-11 dry run through the allowlist; real DB never written."""
+    with get_conn() as conn:
+        aid = conn.execute("SELECT account_id FROM transactions LIMIT 1").fetchone()[0]
+    t = Transaction(account_id=aid, date=date(2025, 3, 5), description="Widget customer payment",
+                    amount=Decimal("75"), transaction_type=TransactionType.CREDIT,
+                    statement_period="2025-03")
+    TransactionRepo.bulk_insert([t])
+    TransactionRepo.update_coa_with_meta(t.id, "1000", "Cash", "0.9", 0.0)
+    gc = _load()
+    assert "--cash-coded" in gc._NEW_FLAGS
+    before = hashlib.sha256(Path(cfg.DB_PATH).read_bytes()).hexdigest() \
+        if Path(cfg.DB_PATH).is_file() else None
+    lines = gc._cash_coded_lines()
+    text = "\n".join(lines)
+    assert lines[0] == "cash-coded: reclassify_cash_coded (C-11): DRY RUN, no writes"
+    assert "cash-coded: balance-sheet coded, non-transfer rows: 1" in text
+    assert "cash-coded: dropped=0" in text
+    assert "75" not in text and "Widget" not in text
+    if before is not None:
+        assert hashlib.sha256(Path(cfg.DB_PATH).read_bytes()).hexdigest() == before

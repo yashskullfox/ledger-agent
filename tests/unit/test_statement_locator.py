@@ -119,7 +119,6 @@ def test_second_locate_makes_no_extraction(pcache, tmp_path):
 
 
 def test_changed_file_invalidates_entry(pcache, tmp_path):
-    _cdir, calls = pcache
     root = tmp_path / "s"
     p = _pdf(root, "m/a.pdf", "SYNTH", "2026-02", "1111")
     assert sl.locate(_Parser, "2026-02", "1111", [root]) == p

@@ -3,6 +3,7 @@ tests/conftest.py  –  Shared pytest fixtures for FinancialIntelligence
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import tempfile
@@ -203,3 +204,12 @@ BANK_X2_REAL_AVAILABLE = _sample_is_real("bank_x2_sample")
 BROKER_Z_REAL_AVAILABLE = _sample_is_real("broker_z_sample")
 BANK_X4_CHECKING_REAL_AVAILABLE = _sample_is_real("bank_x4_checking_sample")
 BANK_X4_CC_REAL_AVAILABLE = _sample_is_real("bank_x4_creditcard_sample")
+
+
+@pytest.fixture(autouse=True)
+def _logging_enabled_per_test():
+    """scripts/goal_check.py disables logging when imported (real-data safety). Reset the
+    process-wide disable level around every test so that import never silences other tests."""
+    logging.disable(logging.NOTSET)
+    yield
+    logging.disable(logging.NOTSET)

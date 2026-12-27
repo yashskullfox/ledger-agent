@@ -65,6 +65,76 @@ def _term_from_codes(codes: str | None) -> str:
     return "unknown"
 
 
+_SUMMARY_HEAD_RE = re.compile(r"^Realized\s*&\s*Unrealized\s+Performance\s+Summary", re.IGNORECASE)
+_SUMMARY_END_RE = re.compile(
+    r"^(?:Notes|Cash Report|Open Positions|Mark-to-Market|Month\s*&|Financial Instrument|"
+    r"Trades|Dividends|Fees)\b", re.IGNORECASE)
+# The four realised columns, in this order, open the row's figures (after Cost Adj.).
+_SUMMARY_COLS_RE = re.compile(
+    r"S\s*/\s*T\s+Profit\s+S\s*/\s*T\s+Loss\s+L\s*/\s*T\s+Profit\s+L\s*/\s*T\s+Loss",
+    re.IGNORECASE)
+# Cost Adj., realised S/T and L/T profit/loss + total, the same five unrealised, total.
+_SUMMARY_FIGURES = 12
+_SUMMARY_NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?|--")
+
+
+def _summary_state(profit: str, loss: str) -> str:
+    """"zero" / "nonzero" / "missing" for one term's profit and loss columns."""
+    if "--" in (profit, loss):
+        return "missing"
+    values = (Decimal(profit.replace(",", "")), Decimal(loss.replace(",", "")))
+    return "nonzero" if any(values) else "zero"
+
+
+def _realized_summary(text: str) -> tuple[bool, bool, dict[str, tuple[str, str]]]:
+    """Read the per-symbol "Realized & Unrealized Performance Summary".
+
+    Returns (section present, known S/T + L/T column order present,
+    {instrument: (short-term state, long-term state)}).  Rows are read only under the
+    known column header; an instrument listed twice keeps its non-zero states.
+    """
+    present = columns = active = ordered = False
+    rows: dict[str, tuple[str, str]] = {}
+    rank = {"zero": 0, "nonzero": 1, "missing": 2}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _SUMMARY_HEAD_RE.match(stripped):
+            present = active = True
+            continue
+        if not active:
+            continue
+        if _SUMMARY_END_RE.match(stripped):
+            active = ordered = False
+            continue
+        if _SUMMARY_COLS_RE.search(stripped):
+            columns = ordered = True
+            continue
+        if not ordered or stripped.startswith("Total"):
+            continue
+        tokens = stripped.split()
+        if tokens and not _SUMMARY_NUM_RE.fullmatch(tokens[-1]):
+            tokens.pop()  # trailing Code column
+        name, figures = tokens[:-_SUMMARY_FIGURES], tokens[-_SUMMARY_FIGURES:]
+        if not name or not all(_SUMMARY_NUM_RE.fullmatch(f) for f in figures):
+            continue
+        symbol = normalize_instrument(" ".join(name))
+        state = (_summary_state(figures[1], figures[2]),
+                 _summary_state(figures[3], figures[4]))
+        old = rows.get(symbol, state)
+        rows[symbol] = (max(old[0], state[0], key=rank.get),
+                        max(old[1], state[1], key=rank.get))
+    return present, columns, rows
+
+
+def _term_from_summary(state: tuple[str, str] | None) -> str:
+    """"short" / "long" only when exactly one term has a figure and the other is zero."""
+    if state == ("nonzero", "zero"):
+        return "short"
+    if state == ("zero", "nonzero"):
+        return "long"
+    return "unknown"
+
+
 _CODE_TAIL_RE = re.compile(r"\s([A-Za-z]{1,4}(?:;[A-Za-z]{1,4})*)$")
 
 
@@ -404,6 +474,12 @@ class BrokerZParser(BaseStatementParser):
                     term="unknown",  # this layout has no Code column
                     settlement_date=trade_date,
                 ))
+
+        # C-24: where the Code column states no term, take it from the realised summary.
+        _, _, summary = _realized_summary(text)
+        for trade in trades:
+            if trade.term == "unknown":
+                trade.term = _term_from_summary(summary.get(trade.symbol))
 
         return trades
 
