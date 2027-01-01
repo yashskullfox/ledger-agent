@@ -56,6 +56,7 @@ _lock = threading.Lock()
 _run_id: str | None = None
 _log_path: Path | None = None
 _initialised = False
+_ended_run_id: str | None = None  # run that already has its session.end marker
 
 _log = logging.getLogger("fi.audit")
 
@@ -124,8 +125,16 @@ def _ensure_initialised() -> None:
         "event": "audit.session.start",
         "run_id": _run_id,
         "retention_days": _RETENTION_DAYS,
-        "audit_dir": str(_AUDIT_DIR),
+        "audit_dir": _without_home(_AUDIT_DIR),
     })
+
+
+def _without_home(path: Path) -> str:
+    """``path`` with the home directory shortened to ``~`` (it can name the user)."""
+    try:
+        return (Path("~") / path.resolve().relative_to(Path.home().resolve())).as_posix()
+    except (ValueError, OSError, RuntimeError):
+        return str(path)
 
 
 def _write_raw(obj: dict[str, Any]) -> None:
@@ -143,7 +152,7 @@ def _write_raw(obj: dict[str, Any]) -> None:
     line = json.dumps(obj, default=str, ensure_ascii=False)
     with _lock:  # BUG-A1 fix: serialise all writes
         try:
-            with _log_path.open("a", encoding="utf-8") as fh:
+            with _log_path.open("a", encoding="utf-8", errors="backslashreplace") as fh:
                 fh.write(line + "\n")
                 fh.flush()
         except OSError as e:
@@ -273,6 +282,8 @@ def shutdown_audit() -> None:
     Emit a clean shutdown marker and flush. Called from atexit / DisposableBean.
     Idempotent.
     """
-    if _DISABLED or not _initialised:
+    global _ended_run_id
+    if _DISABLED or not _initialised or _ended_run_id == _run_id:
         return
+    _ended_run_id = _run_id
     audit("audit.session.end")

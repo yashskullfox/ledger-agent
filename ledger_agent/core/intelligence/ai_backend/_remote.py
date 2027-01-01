@@ -14,7 +14,8 @@ Everything privacy-relevant lives here, once, so a new provider cannot skip it:
      with the backend's scope before they are placed in a prompt.
   3. privacy.audit_egress(payload) runs on the exact outbound payload
      immediately before _send(); a PrivacyLeakError blocks the call.
-  4. Any exception (missing SDK, network, audit failure, malformed / invalid
+  4. No request is made until the company and partner names are configured (C-33).
+  5. Any exception (missing SDK, network, audit failure, malformed / invalid
      response) falls back to the LocalBackend — fail closed, never crash.
 
 Responses are parsed with ``extract_json`` (tolerates ``` fences and prose
@@ -289,9 +290,10 @@ class RemoteAIBackend(AIBackend):
         return redact(text, scope=self._scope)
 
     def _request(self, system: str, user: str) -> str:
-        """Build payload → audit_egress (hard pre-flight) → send."""
-        from ledger_agent.core.privacy import audit_egress
+        """Names known → build payload → audit_egress (hard pre-flight) → send."""
+        from ledger_agent.core.privacy import audit_egress, require_configured_names
 
+        require_configured_names()
         payload = self._build_payload(system, user)
         audit_egress(payload)
         try:

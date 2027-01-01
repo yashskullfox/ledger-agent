@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ledger_agent.core.exceptions import ParserGap
 from ledger_agent.core.intelligence.owner_draws import apply_owner_draw_rule
+from ledger_agent.core.logging_setup import get_logger
 from ledger_agent.core.models import (
     AccountSnapshot,
     ParsedStatement,
@@ -22,6 +23,8 @@ from ledger_agent.core.models import (
 )
 from ledger_agent.core.parsers.base import BaseStatementParser, normalize_instrument
 from ledger_agent.core.parsers.registry import ParserRegistry
+
+log = get_logger(__name__)
 
 try:
     from private.institutions import BROKER_Z as _CFG  # type: ignore
@@ -618,19 +621,8 @@ class BrokerZParser(BaseStatementParser):
             )
             sec = text[start:start + end_m.start()] if end_m else text[start:start + 2000]
             txns: list[Transaction] = []
-            line_re = re.compile(
-                r"(?:^|.*?)(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<desc>.+?)\s+(?P<amt>[-\d,]+\.\d{2})\s*$"
-            )
-            for line in sec.splitlines():
-                m = line_re.match(line.strip())
-                if not m:
-                    continue
-                d = self.parse_date(m.group("date"))
-                desc = m.group("desc").strip()
-                try:
-                    amt = Decimal(m.group("amt").replace(",", ""))
-                except Exception:
-                    continue
+            for iso, desc, amt in _cash_rows(sec, text[start + len(sec):]):
+                d = self.parse_date(iso)
                 if d is None or amt == 0:
                     continue
                 desc_lower = desc.lower()
@@ -664,7 +656,7 @@ class BrokerZParser(BaseStatementParser):
                     account_id="",
                     date=d,
                     description=desc,
-                    raw_description=line.strip(),
+                    raw_description=f"{iso} {desc}",
                     amount=amt,
                     transaction_type=txn_type,
                     statement_period=period,
@@ -785,6 +777,83 @@ class BrokerZParser(BaseStatementParser):
                 coa_name=coa_name,
             ))
         return txns
+
+
+_CASH_DATE_RE = re.compile(r"(?<![\d-])(\d{4}-\d{2}-\d{2})(?![\d-])")
+_MONEY_RE = re.compile(r"(?<![\w.,-])-?\d[\d,]*\.\d{2}(?![\d.,])")
+
+
+def _money(raw: str) -> Decimal:
+    return Decimal(raw.replace(",", ""))
+
+
+def _cash_rows(section: str, after: str = "") -> list[tuple[str, str, Decimal]]:
+    """C-30: (ISO date, description, amount) rows of "Deposits & Withdrawals".
+
+    Statements print this table beside the cash report, and text extraction glues the
+    two columns onto one line: "<date> Electronic Fund Transfer 100.00 Interest Paid 5.00".
+    The last number then belongs to the neighbour column.  Amounts inside parentheses
+    ("(Hold 10.00 of 100.00 Deposit)") are part of the description.  A long description
+    wraps around its row: "Adjustment: ... (Hold 10.00 of" / "<date> 10.00" / "Deposit)".
+
+    The first free amount after the date is normally the row's own.  The printed section
+    total (first amount on the "Total" line, which opens ``after``) checks it: when the
+    first readings do not add up, the other amounts on each line are tried.
+    """
+    lines = [ln.strip() for ln in section.splitlines()]
+    rows: list[tuple[str, list[tuple[str, Decimal]]]] = []  # date, readings (best first)
+    for n, line in enumerate(lines):
+        m = _CASH_DATE_RE.search(line)
+        if not m:
+            continue
+        tail = line[m.end():]
+        # Same length, so offsets still index ``tail``.
+        free = re.sub(r"\([^)]*\)", lambda p: " " * len(p.group()), tail)
+        amounts = list(_MONEY_RE.finditer(free))
+        if not amounts:
+            continue
+        if "(" in free:  # the description wraps inside its parenthesis: the amount is last
+            amounts = [*[a for a in amounts if a.start() < free.index("(")], amounts[-1]]
+        readings = []
+        for a in dict.fromkeys(amounts):
+            desc = tail[:a.start()].strip()
+            if not desc:  # wrapped description: the text sits on the lines around the row
+                k = re.search(r"(?:Adjustment|Cancellation|Electronic|Disbursement|Deposit"
+                              r"|Withdrawal)\b.*$", lines[n - 1] if n else "")
+                if not k:
+                    continue
+                desc = k.group()
+            below = lines[n + 1] if n + 1 < len(lines) else ""
+            if desc.count("(") > desc.count(")") and ")" in below:
+                desc += " " + below[:below.index(")") + 1]
+            readings.append((desc, _money(a.group())))
+        if readings:
+            rows.append((m.group(1), readings))
+    picks = [0] * len(rows)
+    t = re.match(r"\s*Total\s+(-?[\d,]+\.\d{2})", after)
+    if t:
+        found = _readings_for_total([[r[1] for r in rr] for _d, rr in rows], _money(t.group(1)))
+        if found is None:
+            log.warning("cash table rows do not add up to the printed total")
+        else:
+            picks = found
+    return [(d, *rr[k]) for (d, rr), k in zip(rows, picks)]
+
+
+def _readings_for_total(amounts: list[list[Decimal]], total: Decimal) -> list[int] | None:
+    """Which reading of each row makes the column add up; fewest departures from the first."""
+    states: dict[Decimal, tuple[int, list[int]]] = {Decimal("0"): (0, [])}
+    for options in amounts:
+        nxt: dict[Decimal, tuple[int, list[int]]] = {}
+        for value, (cost, picks) in states.items():
+            for k, amount in enumerate(options):
+                key, c = value + amount, cost + (k > 0)
+                if key not in nxt or c < nxt[key][0]:
+                    nxt[key] = (c, [*picks, k])
+        # Bounded work on a garbled page: keep the states closest to the plain reading.
+        states = dict(sorted(nxt.items(), key=lambda p: p[1][0])[:5000])
+    hit = states.get(total)
+    return hit[1] if hit else None
 
 
 def _extract_text_section(text: str, start_pattern: str, end_pattern: str) -> str:

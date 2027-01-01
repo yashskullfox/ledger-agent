@@ -220,11 +220,14 @@ def main() -> None:
         force = "--force" in rest or "-f" in rest
         no_prompt = "--no-prompt" in rest
         show_report = "--report" in rest
-        window_arg = next(
-            (rest[i + 1] for i, r in enumerate(rest) if r == "--window" and i + 1 < len(rest)),
-            None,
-        )
-        folder = next((r for r in rest if not r.startswith("-")), None)
+        window_arg = None
+        positional = list(rest)
+        if "--window" in positional:
+            i = positional.index("--window")
+            # A missing value is passed as "" so the wizard rejects it.
+            window_arg = "".join(positional[i + 1:i + 2])
+            del positional[i:i + 2]
+        folder = next((r for r in positional if not r.startswith("-")), None)
         code = cmd_onboard(
             folder=folder,
             window_arg=window_arg,

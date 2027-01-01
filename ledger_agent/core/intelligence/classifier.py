@@ -38,8 +38,9 @@ from ledger_agent.core.intelligence import owner_draws
 from ledger_agent.core.intelligence.memory import get_memory
 from ledger_agent.core.intelligence.rules import loader as rule_loader
 from ledger_agent.core.intelligence.rules.loader import route_tax_payment as classify_tax_payment
+from ledger_agent.core.intelligence.settlement import cash_wording_code
 from ledger_agent.core.logging_setup import get_logger
-from ledger_agent.core.models import COAEntry, Transaction
+from ledger_agent.core.models import AccountType, COAEntry, Transaction
 
 log = get_logger(__name__)
 
@@ -47,7 +48,7 @@ UNCLASSIFIED_CODE = "9999"
 _TAX_TAGS = frozenset({PTET_TAG, AMBIGUOUS_TAX_TAG})
 UNCLASSIFIED_NAME = "Unclassified – Review Required"
 
-CLASSIFIER_VERSION = "1.3"
+CLASSIFIER_VERSION = "1.4"
 
 # C-03: a bank row whose wording names a money-movement rail (ZELLE / WIRE /
 # TRANSFER) but carries no own-account cue.  The parser emits it with
@@ -144,6 +145,33 @@ def _is_provider_tax_debit(description: str) -> bool:
                for c in rule_loader._tax_cues())
 
 
+_PAYROLL_PROVIDER_RE = re.compile(
+    r"(?<![^\W\d_])(?:PAYROLL|ADP|GUSTO|PAYCHEX|JUSTWORKS|RIPPLING|TRINET)(?![^\W\d_])")
+
+
+def _names_payroll_provider(desc_up: str) -> bool:
+    return bool(_PAYROLL_PROVIDER_RE.search(desc_up))
+
+
+_PAYROLL_CODES = frozenset({"5021", "5040"})
+_EXACT_MEMORY_SCORE = 99
+
+
+def _is_credit_card_account(account_id: str | None) -> bool:
+    """True when the stored account is a credit card (False when unknown)."""
+    if not account_id:
+        return False
+    import sqlite3
+
+    from ledger_agent.core.database import AccountRepo
+
+    try:
+        account = AccountRepo.get_by_id(account_id)
+    except sqlite3.Error:  # no schema yet: the account type is unknown
+        return False
+    return account is not None and account.account_type == AccountType.CREDIT_CARD
+
+
 def _is_balance_sheet_code(code: str | None) -> bool:
     """C-11: asset (1xxx) or liability (2xxx) code."""
     return bool(code) and str(code)[:1] in ("1", "2")
@@ -215,6 +243,13 @@ def classify_transaction(
     if (owner_draws.is_listed_owner_draw(txn)
             or owner_draws.is_listed_owner_contribution(txn)):
         owner_draws.apply_owner_draw_rule(txn)
+        return txn
+
+    # C-30: wages leave a bank account.  A payroll provider charged to a credit card is
+    # its software subscription.  Not remembered (fuzzy memory would spread it to wages).
+    if (amt < 0 and "TAX" not in desc_up and _names_payroll_provider(desc_up)
+            and _is_credit_card_account(txn.account_id)):
+        txn.coa_code, txn.coa_name = "5010", "Software & Subscriptions"
         return txn
 
     if "PAYROLL" in desc_up and amt < 0:
@@ -311,13 +346,25 @@ def classify_transaction(
     result = memory.lookup(
         txn.description, amt, own_account_cue=(own_term or parser_cue) and not candidate
     )
+    # C-30 / D16: mobile deposits, cash withdrawals and card cash rewards.  Not
+    # remembered: fuzzy memory would spread the code to other deposits.  An exact match
+    # in memory (taught by a person) wins over this wording.
+    cash = cash_wording_code(txn.description, txn.amount)
+    taught = bool(result) and result[3] >= _EXACT_MEMORY_SCORE
+    if cash is not None and not taught and not candidate and not parser_cue:
+        txn.coa_code, txn.coa_name = cash.code, cash.name
+        return txn
+
     if result:
         code, name, is_xfer, score = result
         # C-11: a remembered balance-sheet code was learned from the old keyword
         # scan ("deposit" → Cash 1000); do not replay it.
+        # C-30: explicit rules above decide wages and payroll tax; a loose match on an
+        # unrelated card row never inherits them.
+        loose_payroll = code in _PAYROLL_CODES and score < _EXACT_MEMORY_SCORE
         if score >= AUTO_CLASSIFY_THRESHOLD and not _is_balance_sheet_code(code) and not (
             candidate and (is_xfer or code in _CANDIDATE_BLOCKED_CODES)
-        ):
+        ) and not loose_payroll:
             txn.coa_code = code
             txn.coa_name = name
             txn.is_transfer = is_xfer

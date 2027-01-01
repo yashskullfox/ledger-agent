@@ -55,7 +55,7 @@ class ImportReport:
 
 
 INCOMPLETE_YEAR_MESSAGE = (
-    "Fiscal year is not complete: statements missing for some months; "
+    "Fiscal year is not complete: statements missing for some months, or not matching the books; "
     "pass allow_partial=True for provisional figures"
 )
 
@@ -553,8 +553,208 @@ def _confirm_transfer_candidates(entity_id: str) -> int:
     from ledger_agent.core.database import AccountRepo
 
     account_ids = [a.id for a in AccountRepo.list_for_entity(entity_id)]
+    _apply_owner_accounts(account_ids)
+    _reopen_settled_legs(account_ids)
     promoted = _promote_transfer_candidates(account_ids)
-    return promoted + _pair_opposite_legs(account_ids)
+    paired = _pair_opposite_legs(account_ids)
+    _settle_unpaired_legs(account_ids)
+    _type_transfer_legs(account_ids)
+    return promoted + paired
+
+
+def _type_transfer_legs(account_ids: list[str]) -> None:
+    """C-32: a row flagged as a transfer is typed transfer_out / transfer_in by its sign.
+
+    The reconciler pairs by type, so a card payment that a bank prints as a plain debit
+    would otherwise never meet its other side.  Idempotent.
+    """
+    from ledger_agent.core.database import get_conn
+
+    if not account_ids:
+        return
+    marks = ",".join("?" for _ in account_ids)
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE transactions SET transaction_type = CASE WHEN CAST(amount AS REAL) < 0"
+            " THEN 'transfer_out' ELSE 'transfer_in' END"
+            f" WHERE account_id IN ({marks}) AND is_transfer = 1"
+            " AND transaction_type IN ('debit', 'credit') AND CAST(amount AS REAL) != 0",
+            list(account_ids),
+        )
+
+
+def _apply_owner_accounts(account_ids: list[str]) -> int:
+    """C-30: recode stored transfers to / from a listed owner account (D2 / D15).
+
+    Parsers pre-code brokerage transfers as 9000, and the classifier skips pre-coded rows,
+    so the owner rule is applied here for every import path.  Only rows still coded as
+    transfers are touched.  Idempotent.  Returns the rows recoded.
+    """
+    from ledger_agent.core.audit import audit
+    from ledger_agent.core.database import TransactionRepo
+    from ledger_agent.core.intelligence.classifier import (
+        CLASSIFIER_VERSION,
+        TRANSFER_CANDIDATE_TAG,
+        _persist_owner_draw_fields,
+    )
+    from ledger_agent.core.intelligence.owner_draws import apply_owner_draw_rule
+
+    recoded = 0
+    for t in TransactionRepo.list_transfer_legs(account_ids, TRANSFER_CANDIDATE_TAG):
+        prior = t.coa_code
+        if not t.is_transfer or prior != "9000":
+            continue
+        if apply_owner_draw_rule(t) not in ("draw", "contribution"):
+            continue
+        TransactionRepo.update_coa_with_meta(
+            t.id, t.coa_code, t.coa_name, CLASSIFIER_VERSION, 1.0, is_transfer=False)
+        _persist_owner_draw_fields(t)
+        audit("classifier.reassigned", transaction_id=t.id, prior_coa_code=prior,
+              coa_code=t.coa_code, classifier_version=CLASSIFIER_VERSION,
+              source="c30_owner_account")
+        recoded += 1
+    return recoded
+
+
+def _reopen_settled_legs(account_ids: list[str]) -> int:
+    """C-31: a settled row whose other side has arrived becomes a transfer again.
+
+    Statements are imported one account and one month at a time, so the opposite leg may
+    come later.  Only rows still carrying the code their ``settled:`` rule gave are
+    touched (a person's recode stands).  The partner must be an unpaired transfer leg, a
+    transfer candidate, an unclassified row or another settled row.  Returns the count.
+    """
+    from dataclasses import replace
+
+    from ledger_agent.core.audit import audit
+    from ledger_agent.core.database import TransactionRepo, get_conn
+    from ledger_agent.core.intelligence.classifier import (
+        CLASSIFIER_VERSION,
+        TRANSFER_CANDIDATE_TAG,
+    )
+    from ledger_agent.core.intelligence.reconciler import reconcile
+    from ledger_agent.core.intelligence.settlement import (
+        SETTLED_TAG_PREFIX,
+        settle_unpaired_leg,
+        settled_rule,
+    )
+    from ledger_agent.core.models import TransactionType
+
+    if not account_ids:
+        return 0
+    marks = ",".join("?" for _ in account_ids)
+    with get_conn() as conn:
+        rows = [TransactionRepo._row_to_model(r) for r in conn.execute(
+            f"SELECT * FROM transactions WHERE account_id IN ({marks})"
+            " AND (is_transfer=1 OR coa_code IN ('', '9999') OR tags LIKE ? OR tags LIKE ?)"
+            " ORDER BY date, id",
+            [*account_ids, f'%"{SETTLED_TAG_PREFIX}%', f'%"{TRANSFER_CANDIDATE_TAG}"%'],
+        ).fetchall()]
+
+    def _still_settled(t) -> bool:
+        rule = settled_rule(t.tags)
+        result = settle_unpaired_leg(t) if rule and not t.is_transfer else None
+        return result is not None and (result.rule, result.code) == (rule, t.coa_code)
+
+    settled = {t.id for t in rows if _still_settled(t)}
+    if not settled:
+        return 0
+
+    def _leg(t):
+        return replace(t, transaction_type=(TransactionType.TRANSFER_OUT if t.amount < 0
+                                            else TransactionType.TRANSFER_IN))
+
+    flagged = [_leg(t) for t in rows if t.is_transfer]
+    _, unpaired = reconcile(flagged)  # a leg that has its partner never takes another
+    others = [
+        _leg(t) for t in rows if not t.is_transfer and t.amount and (
+            t.id in settled or t.coa_code in ("", "9999")
+            or TRANSFER_CANDIDATE_TAG in (t.tags or []))
+        and t.coa_code not in ("3010", "3040")
+    ]
+    matches, _ = reconcile(unpaired + others)
+    reopened = 0
+    for m in matches:
+        for leg in (m.outgoing, m.incoming):
+            if leg.id not in settled:
+                continue
+            TransactionRepo.update_coa_with_meta(
+                leg.id, "9000", "Inter-Account Transfer", CLASSIFIER_VERSION, 1.0,
+                is_transfer=True)
+            TransactionRepo.set_tags(
+                leg.id, [t for t in leg.tags if not t.startswith(SETTLED_TAG_PREFIX)])
+            with get_conn() as conn:
+                conn.execute("UPDATE transactions SET transaction_type=? WHERE id=?",
+                             (leg.transaction_type.value, leg.id))
+            audit("classifier.reassigned", transaction_id=leg.id,
+                  prior_coa_code=leg.coa_code, coa_code="9000",
+                  classifier_version=CLASSIFIER_VERSION, source="c31_reopen")
+            reopened += 1
+    return reopened
+
+
+def _settle_unpaired_legs(account_ids: list[str]) -> int:
+    """C-30: recode internal-transfer legs that have no opposite leg in any account.
+
+    Runs after both pairing passes.  Legs that reverse each other inside one account are
+    left alone, and so is a row that names one of the entity's own accounts (its statement
+    may be missing).  ``settlement.settle_unpaired_leg`` decides; no rule, no change.
+    Idempotent: a settled row is no longer a transfer.  Returns the rows recoded.
+    """
+    import re
+    from dataclasses import replace
+
+    from ledger_agent.core.accounting.self_audit import same_account_reversals
+    from ledger_agent.core.audit import audit
+    from ledger_agent.core.database import TransactionRepo, get_conn
+    from ledger_agent.core.intelligence.classifier import (
+        CLASSIFIER_VERSION,
+        TRANSFER_CANDIDATE_TAG,
+    )
+    from ledger_agent.core.intelligence.owner_draws import account_refs, known_account_last4
+    from ledger_agent.core.intelligence.reconciler import reconcile
+    from ledger_agent.core.intelligence.settlement import (
+        SETTLED_TAG_PREFIX,
+        settle_unpaired_leg,
+        settled_rule,
+    )
+    from ledger_agent.core.models import TransactionType
+
+    legs = [
+        replace(t, transaction_type=(TransactionType.TRANSFER_OUT if t.amount < 0
+                                     else TransactionType.TRANSFER_IN))
+        for t in TransactionRepo.list_transfer_legs(account_ids, TRANSFER_CANDIDATE_TAG)
+        if t.is_transfer
+    ]
+    if not any(settle_unpaired_leg(t) for t in legs):
+        return 0
+    _, unpaired = reconcile(legs)
+    reversed_ids = {t.id for pair in same_account_reversals(unpaired) for t in pair}
+    settled = 0
+    for leg in unpaired:
+        result = None if leg.id in reversed_ids else settle_unpaired_leg(leg)
+        if result is None:
+            continue
+        # C-31: keep a specific code, and a row a person put back after it was settled.
+        if leg.coa_code not in ("", "9000", "9999") or settled_rule(leg.tags):
+            continue
+        text = f"{leg.description} {leg.raw_description}"
+        refs = {*account_refs(text), *re.findall(r"(?<!\d)\d{4}(?!\d)", text)}
+        if refs & known_account_last4(leg.account_id):
+            continue
+        prior = leg.coa_code
+        TransactionRepo.update_coa_with_meta(
+            leg.id, result.code, result.name, CLASSIFIER_VERSION, 0.8, is_transfer=False)
+        TransactionRepo.set_tags(
+            leg.id, [*(leg.tags or []), SETTLED_TAG_PREFIX + result.rule])
+        kind = TransactionType.DEBIT if leg.amount < 0 else TransactionType.CREDIT
+        with get_conn() as conn:
+            conn.execute("UPDATE transactions SET transaction_type=? WHERE id=?",
+                         (kind.value, leg.id))
+        audit("classifier.reassigned", transaction_id=leg.id, prior_coa_code=prior,
+              coa_code=result.code, classifier_version=CLASSIFIER_VERSION, source="c30_settle")
+        settled += 1
+    return settled
 
 
 def _promote_transfer_candidates(account_ids: list[str]) -> int:
@@ -718,6 +918,40 @@ def _pair_opposite_legs(account_ids: list[str]) -> int:
     return newly_flagged
 
 
+def _accounts_opened_after(account_ids: list[str], period: str) -> set[str]:
+    """C-32: accounts with nothing on record up to ``period`` and a first statement at zero.
+
+    A first statement that opens with money (or does not state its opening balance) means
+    earlier statements are missing, so that account stays a gap.
+    """
+    from ledger_agent.core.database import get_conn
+
+    opened: set[str] = set()
+    with get_conn() as conn:
+        for account_id in account_ids:
+            first_txn = conn.execute(
+                "SELECT MIN(statement_period) FROM transactions WHERE account_id = ?",
+                (account_id,)).fetchone()[0]
+            first = conn.execute(
+                "SELECT s.statement_period, s.beginning_balance, s.ending_balance,"
+                " a.account_type FROM account_snapshots s JOIN accounts a"
+                " ON a.id = s.account_id WHERE s.account_id = ?"
+                " ORDER BY s.statement_period LIMIT 1",
+                (account_id,)).fetchone()
+            if first is None or first[0] <= period or (first_txn and first_txn <= period):
+                continue
+            opening = first["beginning_balance"]
+            if opening is None and first["account_type"] == "credit_card":
+                # Card statements are stored without an opening balance; derive it.
+                moved = sum((Decimal(str(r[0])) for r in conn.execute(
+                    "SELECT amount FROM transactions WHERE account_id = ?"
+                    " AND statement_period = ?", (account_id, first[0]))), Decimal("0"))
+                opening = abs(Decimal(str(first["ending_balance"] or 0))) - abs(moved)
+            if opening is not None and Decimal(str(opening)) == 0:
+                opened.add(account_id)
+    return opened
+
+
 def generate_balance_sheet(fiscal_year: int, period: str | None = None):
     from ledger_agent.core.accounting.balance_sheet import BalanceSheetBuilder
     from ledger_agent.core.database import get_conn, init_db
@@ -769,6 +1003,7 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
             ).fetchall()
             txn_counts = {r[0]: r[1] for r in txn_rows}
 
+    not_open_yet = _accounts_opened_after(acct_ids, last_period)
     for s in skipped:
         acct_id = s.get("account_id")
         if not acct_id:
@@ -780,6 +1015,9 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
             # Account not open during this fiscal year — annotate the
             # coverage manifest and drop from the raise-worthy list.
             s["reason"] = f"account inactive in FY{fiscal_year} (0 snapshots, 0 txns)"
+            continue
+        if acct_id in not_open_yet:
+            s["reason"] = f"account opened after {last_period}"
             continue
         real_gaps.append(s)
 
@@ -1311,7 +1549,7 @@ def pte_estimate(fiscal_year: int, basis: str = "auto") -> PTEEstimate:
     if eff_basis == "insufficient_data":
         raise ValueError(
             f"No fully-covered month in {fiscal_year}: every active account needs a statement "
-            "for January before an estimate can be made."
+            "for January that matches the books before an estimate can be made."
         )
     through = None if eff_basis == "full_year" else cov.through_period
     months = 12 if through is None else cov.through_month
@@ -1362,7 +1600,8 @@ def pte_estimate(fiscal_year: int, basis: str = "auto") -> PTEEstimate:
             0,
             f"Basis: {eff_basis} through {through} ({months} of 12 months fully covered); "
             f"annual figures are projected ×{annualize.quantize(Decimal('0.01'))}. "
-            "Import the missing statements for full-year figures.",
+            "Import the missing statements, or correct those that do not match, "
+            "for full-year figures.",
         )
     if paid_ytd > 0:
         notes_list.append(

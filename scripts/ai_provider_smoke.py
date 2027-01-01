@@ -38,6 +38,13 @@ SYNTHETIC = (
 )
 
 
+_STAND_IN_NAMES = {
+    "FI_PRIVACY_ENTITY_NAME": "Zorvexa Haldenby Group",
+    "FI_PARTNER_1_NAME": "Quillona Abernastic",
+    "FI_PARTNER_2_NAME": "Tamsinel Verholtz",
+}
+
+
 def _sdk_present(provider: str) -> bool:
     try:
         importlib.import_module(_SDK_MODULE[provider])
@@ -119,18 +126,23 @@ def main(argv: list[str] | None = None, out=None) -> int:
     if unknown:
         ap.error("unknown provider(s); choose from " + ",".join(PROVIDERS))
     prev_disable = logging.root.manager.disable
-    prev_mode = os.environ.get("FI_AI_EGRESS_MODE")
+    # C-33: remote AI needs names to mask.  The texts here are synthetic, so stand-ins do
+    # where the owner has not set the real ones yet.
+    forced = {"FI_AI_EGRESS_MODE": "redact",
+              **{k: v for k, v in _STAND_IN_NAMES.items() if not os.environ.get(k)}}
+    previous = {k: os.environ.get(k) for k in forced}
     logging.disable(logging.CRITICAL)
-    os.environ["FI_AI_EGRESS_MODE"] = "redact"
+    os.environ.update(forced)
     try:
         print("egress mode: redact (forced); 3 synthetic descriptions per provider", file=out)
         statuses = [smoke_provider(p, out) for p in wanted]
     finally:
         logging.disable(prev_disable)
-        if prev_mode is None:
-            os.environ.pop("FI_AI_EGRESS_MODE", None)
-        else:
-            os.environ["FI_AI_EGRESS_MODE"] = prev_mode
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
     return 1 if "error" in statuses else 0
 
 

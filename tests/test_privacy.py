@@ -257,12 +257,12 @@ class TestDetectorAccountNumber:
         assert "7890" not in out
 
     def test_bare_run_without_context_detected(self):
-        # P-05: a bare 8+ digit run is redacted even without an account keyword
-        # (was: not detected).  Short numbers stay.
+        # P-05 / P-19: a bare 7+ digit run is redacted even without an account
+        # keyword.  Short numbers stay.
         out = _safe("Amount is 12345678")
         assert _has_token(out, "ACCT")
         assert "12345678" not in out
-        assert _safe("Invoice 1234567 paid") == "Invoice 1234567 paid"
+        assert _safe("Invoice 123456 paid") == "Invoice 123456 paid"
 
 
 # ── Detector category 6: Email ────────────────────────────────────────────────
@@ -545,10 +545,10 @@ class TestStrictMode:
         from ledger_agent.core import config as _cfg
         _cfg.AI_EGRESS_MODE = "strict"
 
-        # A 7-digit number is below the P-05 bare-run detector (8+ digits),
-        # but strict mode should catch any 7+ digit run
+        # A currency-prefixed amount is excluded from the detectors (P-19 masks
+        # every other 7+ digit run), but strict mode still catches it
         with pytest.raises(PrivacyLeakError, match="digit-run"):
-            redact("Reference: 1234567", scope="openai")
+            redact("Total $1234567", scope="openai")
 
     def test_strict_allows_clean_text(self, monkeypatch):
         monkeypatch.setenv("FI_AI_EGRESS_MODE", "strict")

@@ -23,6 +23,10 @@ the account's active span for the year:
   covered by ANY account this year (an account that simply stopped being imported
   while others continued is treated as a gap, not as closed — fail closed).
 
+C-32: a month also has to agree with the books.  A statement whose transactions do not
+explain its closing balance, or whose opening balance differs from the prior closing,
+makes that month incomplete, so annual figures need twelve months that match.
+
 Pure module: reads SQLite via ``get_conn`` only.
 """
 from __future__ import annotations
@@ -40,6 +44,8 @@ class PeriodCoverage:
     covered: dict[str, list[int]] = field(default_factory=dict)
     # account_id → months inside its required span with no statement/transactions
     missing: dict[str, list[int]] = field(default_factory=dict)
+    # account_id → months whose statement does not tie out or does not follow the prior one
+    unreconciled: dict[str, list[int]] = field(default_factory=dict)
     complete_months: list[int] = field(default_factory=list)  # months complete for all accounts
     complete_through_month: int = 0  # largest M such that months 1..M are all complete
 
@@ -83,6 +89,7 @@ class PeriodCoverage:
             "complete_months": list(self.complete_months),
             # account ids are opaque internal UUIDs, never account numbers
             "missing": {k: list(v) for k, v in self.missing.items() if v},
+            "unreconciled": {k: list(v) for k, v in self.unreconciled.items() if v},
         }
 
 
@@ -94,6 +101,23 @@ def _month_of(period: str, fiscal_year: int) -> int | None:
     except ValueError:
         return None
     return m if 1 <= m <= 12 else None
+
+
+def _unreconciled_months(entity_id: str, fiscal_year: int) -> dict[str, list[int]]:
+    """Months per account that fail the statement tie-out or the month-to-month check."""
+    from ledger_agent.core.accounting.continuity import find_continuity
+    from ledger_agent.core.accounting.self_audit import check_statement_tieout
+    from ledger_agent.core.database import get_conn
+
+    with get_conn() as conn:
+        breaks = [*check_statement_tieout(conn, entity_id, fiscal_year).details,
+                  *find_continuity(conn, entity_id, fiscal_year).breaks]
+    found: dict[str, set[int]] = {}
+    for item in breaks:
+        month = _month_of(item["period"], fiscal_year)
+        if month is not None:
+            found.setdefault(item["account_id"], set()).add(month)
+    return {account: sorted(months) for account, months in found.items()}
 
 
 def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
@@ -149,8 +173,12 @@ def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
     # Months before ANY account has data (entity formed / first account opened mid-year)
     # had no activity to report, so they are complete by definition.
     inception = 1 if earlier else min(min(ms) for ms in covered.values())
+    cov.unreconciled = _unreconciled_months(entity_id, fiscal_year)
+    broken = {m for months in cov.unreconciled.values() for m in months}
     complete = []
     for m in range(1, 13):
+        if m in broken:
+            continue
         req = required_by_month[m]
         if (not req and m < inception) or (req and all(m in covered.get(a, set()) for a in req)):
             complete.append(m)

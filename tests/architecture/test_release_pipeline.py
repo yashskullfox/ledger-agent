@@ -3,8 +3,14 @@ inline assertions in workflow YAML (they live in pytest, where the dev branch ru
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -139,3 +145,85 @@ def test_html_report_options_match_report_type():
     options = re.findall(r'<option value="([a-z0-9_]+)"', html)
     assert set(options) == set(_enum_wires())
     assert len(options) == len(set(options))
+
+
+# ── X-23: Python artifacts hold tracked files only, and are checked before upload ────────
+_ARTIFACT_JOBS = ["build-core", "build-cli", "build-mcp"]
+
+
+def _package_step(job: str) -> str:
+    steps = _release()["jobs"][job]["steps"]
+    return next(s["run"] for s in steps if s.get("name", "").startswith("Package "))
+
+
+def test_python_artifacts_are_built_from_tracked_files():
+    for job in _ARTIFACT_JOBS:
+        script = _package_step(job)
+        assert "git archive" in script, job
+        assert not re.search(r"^\s*(zip|tar)\s", script, re.M), f"{job}: packs the working folder"
+
+
+def test_repro_check_uses_the_same_packer():
+    text = (ROOT / ".github/workflows/repro-check.yml").read_text(encoding="utf-8")
+    assert text.count("git archive --format=zip") == 2
+    assert not re.search(r"\|\s*sort\s*\|\s*zip\b", text)
+
+
+def test_release_checks_artifact_contents_before_upload():
+    for job in _ARTIFACT_JOBS:
+        steps = _release()["jobs"][job]["steps"]
+        runs = [str(s.get("run", "")) for s in steps]
+        package = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Package "))
+        checks = [i for i, r in enumerate(runs)
+                  if r.startswith("python scripts/check_artifact_contents.py dist-")]
+        upload = next(i for i, s in enumerate(steps) if "upload-artifact" in s.get("uses", ""))
+        assert checks and package < checks[0] < upload, job
+        assert "continue-on-error" not in steps[checks[0]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not (shutil.which("bash") and shutil.which("git")),
+    reason="runs the workflow's bash package steps",
+)
+@pytest.mark.parametrize("job", _ARTIFACT_JOBS)
+def test_package_step_leaves_local_files_out(tmp_path, job):
+    """Run the real package script in a synthetic repo that also holds local-only files."""
+    env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path),
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    repo = tmp_path / "repo"
+
+    def put(rel: str) -> None:
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("synthetic\n", encoding="utf-8")
+
+    def run(*cmd: str) -> None:
+        subprocess.run(cmd, cwd=repo, env=env, check=True, capture_output=True)
+
+    for rel in ["ledger_agent/__init__.py", "ledger_agent/core/a.py", "ledger_agent/mcp/a.py",
+                "ledger_agent/bridge/a.py", "packaging/core/a.txt", "packaging/mcp/a.txt",
+                "LICENSE", "requirements.txt", "requirements.lock", "private/a.example.py",
+                "tests/t.py", "webapp/w.txt"]:
+        put(rel)
+    run("git", "init", "-q")
+    run("git", "add", "-A")
+    run("git", "commit", "-qm", "synthetic")
+    local = ["private/institutions.py", ".env", "data/db/x.db", "statements/x.pdf",
+             "backup.csv", "ledger_agent/core/local.db", "ledger_agent/mcp/.env"]
+    for rel in local:
+        put(rel)
+
+    run("bash", "-e", "-c", _package_step(job).replace("${{ env.VERSION }}", "0.0.0"))
+    (artifact,) = (repo / f"dist-{job.removeprefix('build-')}").iterdir()
+    assert artifact.name.startswith("ledger-agent-") and "-v0.0.0." in artifact.name
+    checker = ROOT / "scripts" / "check_artifact_contents.py"
+    run(sys.executable, str(checker), str(artifact), "--repo", str(repo))
+    if artifact.suffix == ".zip":
+        with zipfile.ZipFile(artifact) as zf:
+            names = set(zf.namelist())
+    else:
+        with tarfile.open(artifact) as tf:
+            names = set(tf.getnames())
+        assert not any(n.startswith(("tests", "webapp")) for n in names)
+    assert "ledger_agent/core/a.py" in names
+    assert not names & set(local)

@@ -107,6 +107,10 @@ def _egress_redact(monkeypatch):
     """Force the default redact egress mode (other tests may leave 'mock' set)."""
     monkeypatch.setattr(_cfg, "AI_EGRESS_MODE", "redact")
     monkeypatch.setattr(_cfg, "OPENAI_BASE_URL", "")
+    # C-33: remote AI needs the names to mask (synthetic, in no test text)
+    monkeypatch.setenv("FI_PRIVACY_ENTITY_NAME", "Zorvexa Haldenby Group")
+    monkeypatch.setenv("FI_PARTNER_1_NAME", "Quillona Abernastic")
+    monkeypatch.setenv("FI_PARTNER_2_NAME", "Tamsinel Verholtz")
 
 
 @pytest.fixture
@@ -578,3 +582,46 @@ class TestAnthropicAuthToken:
         kwargs = ai_backend.build_backend("anthropic")._remote._client.init_kwargs
         assert kwargs["api_key"] == "test-key-not-real"
         assert "auth_token" not in kwargs
+
+
+# ── C-33: no names configured, no remote request ──────────────────────────────
+
+@pytest.mark.parametrize("unset", [
+    {"FI_PRIVACY_ENTITY_NAME": None},
+    {"FI_PARTNER_2_NAME": None},
+    {"FI_PRIVACY_ENTITY_NAME": "Entity"},  # a placeholder is not a name
+    {"FI_PARTNER_1_NAME": "Partner A"},
+], ids=["no_entity", "one_partner", "placeholder_entity", "placeholder_partner"])
+def test_remote_ai_is_blocked_until_names_are_configured(monkeypatch, unset):
+    sent: list[Any] = []
+
+    class _Remote(_remote.RemoteAIBackend):
+        backend_name = "fake"
+
+        def _build_payload(self, system, user):
+            return {"system": system, "user": user}
+
+        def _send(self, payload):
+            sent.append(payload)
+            return GOOD_JSON
+
+    monkeypatch.setattr(_cfg, "PRIVACY_ENTITY_NAME", "")
+    monkeypatch.setattr(privacy, "_load_db_entity_names", lambda: ())
+    assert privacy.privacy_status()["remote_ai_names_configured"] is True
+    _Remote().classify_transaction("ADOBE", -10.0)
+    assert len(sent) == 1
+    for key, value in unset.items():
+        if value is None:
+            monkeypatch.delenv(key)
+        else:
+            monkeypatch.setenv(key, value)
+    assert privacy.privacy_status()["remote_ai_names_configured"] is False
+    backend = _Remote()
+    assert backend.classify_transaction("ADOBE", -10.0)["coa_code"]  # local result
+    backend.enhance_memory_rule("ADOBE", "5010", 1)
+    backend.explain_classification("ADOBE", "5010", "Software & Subscriptions")
+    assert len(sent) == 1
+    with pytest.raises(privacy.ProtectedNamesNotConfiguredError) as err:
+        privacy.require_configured_names()
+    assert "FI_PRIVACY_ENTITY_NAME" in str(err.value)
+    assert "Zorvexa" not in str(err.value)
