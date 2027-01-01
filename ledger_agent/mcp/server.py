@@ -132,9 +132,16 @@ def _client_safe_value_error(exc: ValueError) -> bool:
 def _dispatch(msg: dict) -> dict | None:
     from ledger_agent.mcp.tools import TOOL_SCHEMAS, call_tool
 
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"}}
     msg_id = msg.get("id")
     method = msg.get("method", "")
     params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return None if msg_id is None else {
+            "jsonrpc": "2.0", "id": msg_id,
+            "error": {"code": -32602, "message": "Invalid params"}}
 
     def _ok(result):
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}

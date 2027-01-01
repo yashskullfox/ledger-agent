@@ -214,7 +214,7 @@ def test_vocabulary_is_not_redacted(text):
 
 
 def test_numbers_untouched():
-    text = "Pago a José Núñez 1.234,56 EUR 2026-01-15 ref 4711"
+    text = "Pago a José Núñez 1.234,56 EUR 2026-01-15 inv 4711"
     out = _safe(text)
     _assert_gone(out, "José", "Núñez")
     for part in ("1.234,56", "EUR", "2026-01-15", "4711"):

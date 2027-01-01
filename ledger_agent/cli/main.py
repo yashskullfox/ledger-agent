@@ -23,6 +23,7 @@ Usage
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -86,13 +87,63 @@ def _print(msg: str, style: str = "") -> None:
         print(msg)
 
 
+def _fail(msg: object, no_prompt: bool) -> int:
+    """Report an error (stderr under ``--no-prompt``: stdout carries only JSON)."""
+    if no_prompt:
+        print(msg, file=sys.stderr)
+    else:
+        _print(f"[red]{msg}[/red]")
+    return 1
+
+
+# Options that take a value: that value is never a positional argument.
+_VALUE_OPTIONS = ("--quarter", "--amount", "--paid-on", "--partner", "--window")
+# Used only when no year is given and the database holds no statements.
+_FALLBACK_YEAR = 2024
+
+
+def _positionals(args: list[str]) -> list[str]:
+    """``args`` without options and without the values those options consume."""
+    out: list[str] = []
+    skip = False
+    for a in args:
+        if skip and not a.startswith("--"):
+            skip = False
+            continue
+        skip = a in _VALUE_OPTIONS
+        if not a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def _latest_year() -> int:
+    """Latest fiscal year with statements in the DB, else ``_FALLBACK_YEAR``."""
+    from ledger_agent.core.database import get_conn, init_db
+
+    init_db()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(substr(statement_period, 1, 4)) FROM ("
+            "SELECT statement_period FROM account_snapshots "
+            "UNION ALL SELECT statement_period FROM transactions) "
+            "WHERE statement_period GLOB '[1-9][0-9][0-9][0-9]-*'"
+        ).fetchone()
+    return int(row[0]) if row and row[0] else _FALLBACK_YEAR
+
+
+def _year(args: list[str]) -> int:
+    """The positional year argument, else the latest year with statements."""
+    given = next((a for a in _positionals(args) if a.isdigit()), None)
+    return int(given) if given else _latest_year()
+
+
 # ---------------------------------------------------------------------------
 # Sub-commands
 # ---------------------------------------------------------------------------
 
 def cmd_scan(args: list[str]) -> int:
     """Import statements from a folder."""
-    folder_arg = next((a for a in args if not a.startswith("-")), None)
+    folder_arg = next(iter(_positionals(args)), None)
     no_prompt   = "--no-prompt" in args
     allow_partial = "--allow-partial" in args
 
@@ -101,14 +152,14 @@ def cmd_scan(args: list[str]) -> int:
     )
 
     api = _import_api()
-    _print(f"📂  Scanning [bold]{folder}[/bold] …", "")
-    report = api.import_statements(folder, allow_partial=allow_partial)
+    with contextlib.redirect_stdout(sys.stderr) if no_prompt else contextlib.nullcontext():
+        _print(f"📂  Scanning [bold]{folder}[/bold] …", "")
+        report = api.import_statements(folder, allow_partial=allow_partial)
 
-    _print(f"✅  Imported: [green]{report.imported}[/green]  "
-           f"⏭  Skipped: {report.skipped}  "
-           f"❌  Failed: [red]{report.failed}[/red]")
+        _print(f"✅  Imported: [green]{report.imported}[/green]  "
+               f"⏭  Skipped: {report.skipped}  "
+               f"❌  Failed: [red]{report.failed}[/red]")
 
-    if report.failed_files:
         for f in report.failed_files:
             _print(f"  ⚠  Failed: {f}", "yellow")
 
@@ -126,9 +177,11 @@ def cmd_scan(args: list[str]) -> int:
 
 def cmd_balance(args: list[str]) -> int:
     """Generate and display balance sheet."""
-    year_arg = next((a for a in args if a.isdigit()), None)
-    year = int(year_arg) if year_arg else 2024
-    period = next((a for a in args if len(a) == 7 and a[:4].isdigit() and a[4] == "-" and a[5:].isdigit()), None)
+    positional = _positionals(args)
+    period = next((a for a in positional
+                   if len(a) == 7 and a[:4].isdigit() and a[4] == "-" and a[5:].isdigit()), None)
+    year_arg = next((a for a in positional if a.isdigit()), None)
+    year = int(year_arg or period[:4]) if (year_arg or period) else _latest_year()
 
     api = _import_api()
     from ledger_agent.core.reports.renderer import render_balance_sheet
@@ -145,9 +198,13 @@ def cmd_balance(args: list[str]) -> int:
 def cmd_tax(args: list[str]) -> int:
     """Show the entity-level PTET estimate (``api.pte_estimate``), or record an external
     PTE payment via ``--record-payment``.  ``--no-prompt`` prints the estimate as JSON."""
-    year_arg = next((a for a in args if a.isdigit() and len(a) == 4), None)
-    year = int(year_arg) if year_arg else 2024
+    years = [int(a) for a in _positionals(args) if a.isdigit() and len(a) == 4]
     no_prompt = "--no-prompt" in args
+    if "--record-payment" in args and len(years) != 1:
+        # Never guess: a wrong year books the payment in the wrong return.
+        return _fail("--record-payment needs one fiscal year: "
+                     "ledger tax <year> --record-payment ...", no_prompt)
+    year = years[0] if years else _latest_year()
 
     api = _import_api()
     if "--record-payment" in args:
@@ -164,7 +221,7 @@ def cmd_tax(args: list[str]) -> int:
             try:
                 paid_on = args[args.index("--paid-on") + 1]
             except IndexError:
-                pass
+                return _fail("--paid-on needs a date (YYYY-MM-DD)", no_prompt)
         try:
             rec = api.record_pte_payment(year, quarter, amount, paid_on=paid_on)
             msg = (
@@ -175,15 +232,15 @@ def cmd_tax(args: list[str]) -> int:
                 print(msg, file=sys.stderr)  # stdout carries only the JSON estimate
             else:
                 _print(f"[green]{msg}[/green]")
+        except ArithmeticError:
+            return _fail("--amount must be a number", no_prompt)
         except ValueError as e:
-            _print(f"[red]{e}[/red]")
-            return 1
+            return _fail(e, no_prompt)
 
     try:
         est = api.pte_estimate(year)
     except ValueError as e:
-        _print(f"[red]{e}[/red]")
-        return 1
+        return _fail(e, no_prompt)
 
     if no_prompt:
         import dataclasses
@@ -197,8 +254,7 @@ def cmd_tax(args: list[str]) -> int:
 
 def cmd_form1065(args: list[str]) -> int:
     """Show Form 1065 summary."""
-    year_arg = next((a for a in args if a.isdigit()), None)
-    year = int(year_arg) if year_arg else 2024
+    year = _year(args)
 
     api = _import_api()
     try:
@@ -224,8 +280,7 @@ def cmd_form1065(args: list[str]) -> int:
 
 def cmd_k1(args: list[str]) -> int:
     """Show Schedule K-1 for a partner."""
-    year_arg = next((a for a in args if a.isdigit()), None)
-    year = int(year_arg) if year_arg else 2024
+    year = _year(args)
     # --partner partner_1|partner_2
     partner = "partner_1"
     try:
@@ -252,16 +307,14 @@ def cmd_k1(args: list[str]) -> int:
 
 def cmd_summary(args: list[str]) -> int:
     """Print customer-readable outcome summary (W27 contract)."""
-    year_arg = next((a for a in args if a.isdigit()), None)
-    year = int(year_arg) if year_arg else 2024
+    year = _year(args)
     no_prompt = "--no-prompt" in args
 
     api = _import_api()
     try:
         s = api.build_customer_summary(year)
     except ValueError as e:
-        _print(f"[red]{e}[/red]")
-        return 1
+        return _fail(e, no_prompt)
 
     if no_prompt:
         import dataclasses
@@ -329,16 +382,14 @@ def cmd_audit(args: list[str]) -> int:
     Exit code 0 for pass/warn, 1 when the audit fails or cannot run.
     ``--no-prompt`` prints the audit report as JSON on stdout.
     """
-    year_arg = next((a for a in args if a.isdigit() and len(a) == 4), None)
-    year = int(year_arg) if year_arg else 2024
+    year = _year([a for a in args if not a.isdigit() or len(a) == 4])
     no_prompt = "--no-prompt" in args
 
     api = _import_api()
     try:
         report = api.audit_year(year)
     except ValueError as e:
-        _print(f"[red]{e}[/red]")
-        return 1
+        return _fail(e, no_prompt)
 
     if no_prompt:
         print(json.dumps(report, indent=2, default=str))
@@ -358,8 +409,7 @@ def cmd_audit(args: list[str]) -> int:
 
 def cmd_reconcile(args: list[str]) -> int:
     """Run year-end reconciliation."""
-    year_arg = next((a for a in args if a.isdigit()), None)
-    year = int(year_arg) if year_arg else 2024
+    year = _year(args)
 
     api = _import_api()
     try:

@@ -106,8 +106,17 @@ def test_closest_date_wins_and_each_leg_used_once():
     legs = [_leg("o1", "acct-1", "-100"), _leg("o2", "acct-1", "-100", days=5),
             _leg("i1", "acct-2", "100", days=6)]
     matches, unmatched = reconcile(legs)
-    assert _pairs(matches) == {("o1", "i1")}  # o1 is processed first; i1 then used
-    assert [t.id for t in unmatched] == ["o2"]
+    assert _pairs(matches) == {("o2", "i1")}  # C-30: 1 day apart beats 6 days
+    assert [t.id for t in unmatched] == ["o1"]
+
+
+def test_pairing_moves_a_leg_when_that_pairs_more():
+    """C-30: o1 takes its same-day partner only if o2 can still be paired elsewhere."""
+    legs = [_leg("o1", "acct-1", "-100"), _leg("o2", "acct-1", "-100", days=-6),
+            _leg("i1", "acct-2", "100"), _leg("i2", "acct-3", "100", days=5)]
+    matches, unmatched = reconcile(legs)
+    assert _pairs(matches) == {("o1", "i2"), ("o2", "i1")}
+    assert unmatched == []
 
 
 def test_amount_must_match_exactly():

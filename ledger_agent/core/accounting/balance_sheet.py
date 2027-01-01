@@ -342,13 +342,12 @@ class BalanceSheetBuilder:
         # as (assets – liabilities), which would make is_balanced trivially True.
         #
         # Equity components:
-        #   1. Capital contributions (coa_code 3010, credits from all periods)
+        #   1. Capital contributions (coa_code 3010, credits through this period)
         #   2. Distributions (coa_code 3010 debits, plus 3040 owner draws — negative amounts)
         #   3. Prior-period retained earnings (net income from all periods except current)
         #   4. Current-period net income (rev – exp computed above)
         #
-        # For simplicity we aggregate all 3010 transactions ever recorded (not just
-        # this period) as "capital contributed", which is accurate for single-year
+        # 3010 is aggregated from the first period on record through this one.
         # Pull ALL transactions (across all periods) for capital / retained earnings
         # by querying the DB directly with no period filter.
         from ledger_agent.core.database import get_conn
@@ -360,13 +359,14 @@ class BalanceSheetBuilder:
                 (self.entity_id,),
             ).fetchall()
 
-        capital_net = Decimal("0")  # net of all 3010 credits/debits (contributions – distributions)
+        capital_net = Decimal("0")  # net of 3010 credits/debits through this period
         distributions = Decimal("0")  # 3040 owner draws through this period (negative)
         for row in _all_rows:
             code = row[0]  # coa_code
             amt = Decimal(str(row["amount"]))  # amount
             # Capital contributions / distributions
-            if code == "3010":
+            # C-32: only what was contributed by this date; a later one is not yet capital.
+            if code == "3010" and (row["statement_period"] or "") <= self.period:
                 capital_net += amt  # credits positive, debits negative
             # C-04: members' distributions / owner draws (3040) reduce equity.
             elif code == "3040" and (row["statement_period"] or "") <= self.period:

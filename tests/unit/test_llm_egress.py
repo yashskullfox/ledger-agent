@@ -119,6 +119,7 @@ def _privacy_env(monkeypatch):
     monkeypatch.setattr(_cfg, "OPENAI_BASE_URL", "")
     monkeypatch.delenv("FI_PRIVACY_ENTITY_NAME", raising=False)
     monkeypatch.setenv("FI_PARTNER_1_NAME", PARTNER_NAME)
+    monkeypatch.setenv("FI_PARTNER_2_NAME", "Tamsinel Verholtz")  # C-33: two partners needed
     privacy._reset_session()
     yield
     privacy._reset_session()

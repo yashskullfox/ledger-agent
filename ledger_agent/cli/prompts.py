@@ -56,10 +56,9 @@ def ask_select(prompt: str, choices: list, default=None):
     for i, c in enumerate(choices, 1):
         print(f"  {i}. {c}")
     idx = input("Enter number: ").strip()
-    try:
+    if idx.isdecimal() and 1 <= int(idx) <= len(choices):
         return choices[int(idx) - 1]
-    except (ValueError, IndexError):
-        return default
+    return default
 
 
 def ask_autocomplete(prompt: str, choices: list[str], default: str = "") -> str:

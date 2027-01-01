@@ -55,6 +55,22 @@ _LEGACY_SEEDS_DROPPED = frozenset({
 })
 
 
+# C-32: words that say what kind of company it is, not which one.
+_GENERIC_WORDS = frozenset({
+    "LLC", "INC", "LTD", "CORP", "CO", "COMPANY", "LLP", "PLC", "THE", "AND",
+    "SA", "SL", "SAS", "SRL", "CV", "DE",
+})
+
+
+def _shares_a_name(pattern_norm: str, desc_norm: str) -> bool:
+    """Whether a fuzzy hit rests on more than a shared company suffix such as LLC."""
+    words = [w for w in re.findall(r"[^\W\d_]+", pattern_norm) if len(w) > 1]
+    names = [w for w in words if w not in _GENERIC_WORDS]
+    if not names or len(names) == len(words):
+        return True  # no suffix in the pattern: the score stands on its own
+    return any(fuzz.partial_ratio(w, desc_norm) >= 80 for w in names)
+
+
 def direction_for_amount(amount: float | None) -> str:
     """``in`` for an inflow, ``out`` for an outflow, ``any`` when unknown or zero."""
     if amount is None:
@@ -176,6 +192,8 @@ class ClassificationMemory:
             )
             if result:
                 matched_pattern, score, _ = result
+                if not _shares_a_name(self._normalise(matched_pattern), desc_norm):
+                    return None
                 return hit(choices[matched_pattern], score)
 
         return None

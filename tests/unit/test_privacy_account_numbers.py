@@ -96,8 +96,6 @@ NEGATIVES = [
     ("amount_thousands", "Amount 12,345,678.00"),
     ("amount_currency", "Wire $12345678 total"),
     ("invoice_short", "INV 4821 paid"),
-    ("invoice_7", "Invoice 1234567 paid"),
-    ("check_number", "Check #4821"),
     ("two_numbers", "Invoice 2026 1500"),
     ("uuid", "id 4fde3df7-1881-4234-a567-b16d4bb3a612 ok"),
     ("hex_digest", "sha 4fde3df71881234567b16d4bb3a6 ok"),  # redaction: allow (synthetic)

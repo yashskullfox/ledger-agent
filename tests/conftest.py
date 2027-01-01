@@ -33,6 +33,10 @@ def pytest_configure(config):
     global _TEST_TMP_DIR
     tmp = Path(tempfile.mkdtemp(prefix="fi_test_"))
     _TEST_TMP_DIR = tmp
+    if "ledger_agent.core.config" in sys.modules:
+        # Imported too early (a plugin, for example): its paths already point at the real
+        # data folder, and tests would write there.
+        pytest.exit("ledger_agent was imported before the test paths were set", returncode=3)
     os.environ.setdefault("FI_DATA_DIR", str(tmp))
     os.environ.setdefault("FI_DB_PATH", str(tmp / "test.db"))
     os.environ.setdefault("FI_MEMORY_FILE", str(tmp / "test_memory.json"))

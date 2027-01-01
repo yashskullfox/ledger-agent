@@ -125,12 +125,15 @@ def check_period_coverage(entity_id: str, fiscal_year: int) -> CheckResult:
 
     cov = compute_period_coverage(entity_id, fiscal_year)
     missing = [{"account_id": a, "missing_months": m} for a, m in cov.missing.items() if m]
+    unreconciled = sum(len(m) for m in cov.unreconciled.values())
     status = "pass" if cov.is_full_year else "warn"
     return CheckResult(
         "period_coverage", status,
         f"Basis {cov.basis}: months 1–{cov.complete_through_month} complete for every account"
-        + (f"; {sum(len(d['missing_months']) for d in missing)} statement(s) missing." if missing else "."),
-        missing,
+        + (f"; {sum(len(d['missing_months']) for d in missing)} statement(s) missing" if missing else "")
+        + (f"; {unreconciled} statement(s) do not match the books" if unreconciled else "") + ".",
+        missing + [{"account_id": a, "unreconciled_months": m}
+                   for a, m in cov.unreconciled.items()],
     )
 
 

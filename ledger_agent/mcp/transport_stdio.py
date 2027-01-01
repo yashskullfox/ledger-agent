@@ -23,13 +23,10 @@ def read_message() -> dict | None:
     Raises ``json.JSONDecodeError`` on a malformed line (caller should
     send a parse-error response).
     """
-    line = sys.stdin.readline()
-    if not line:
-        return None
-    line = line.strip()
-    if not line:
-        return None
-    return json.loads(line)
+    while line := sys.stdin.readline():
+        if line.strip():  # a blank line is not EOF
+            return json.loads(line)
+    return None
 
 
 def write_message(obj: Any) -> None:

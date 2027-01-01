@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from ledger_agent.core.intelligence.settlement import is_deposit_hold, settle_unpaired_leg
 from ledger_agent.core.models import Transaction, TransactionType
 
 # Maximum settlement lag, in calendar days, between the two legs of a transfer.
@@ -45,7 +46,8 @@ def reconcile(
     Match TRANSFER_OUT ↔ TRANSFER_IN pairs across different accounts.
 
     ``all_transactions`` must belong to a single entity.  Non-transfer rows are
-    ignored.  The input objects are not modified.
+    ignored.  The input objects are not modified.  Pairs are chosen for all legs
+    together: closest dates first, then as many pairs as the legs allow.
 
     Returns:
         (matches, unmatched_transfers) — unmatched holds every TRANSFER_OUT /
@@ -58,32 +60,74 @@ def reconcile(
         t for t in all_transactions if t.transaction_type == TransactionType.TRANSFER_IN
     ]
 
-    matches: list[ReconciliationMatch] = []
-    matched_ids: set = set()
+    # C-30: every admissible (gap, out, in) pair; both legs in one account (or an
+    # unknown account) is not an inter-account transfer, nor is a broker's deposit hold.
+    # C-31: ties are broken by content, never by row id or input order, and a leg that has
+    # another explanation (a payment to a payee) gives way to one that has none.
+    def _rank(t: Transaction) -> tuple:
+        return (settle_unpaired_leg(t) is not None, t.date, t.description or "",
+                t.raw_description or "", t.account_id or "")
 
-    for out in outgoing:
-        best: tuple[int, Transaction] | None = None
-        for inc in incoming:
-            if inc.id in matched_ids:
-                continue
-            # Both legs in one account (or account unknown) → not an inter-account transfer.
-            if not out.account_id or out.account_id == inc.account_id:
-                continue
-            if abs(out.amount) != abs(inc.amount):
-                continue
-            delta = abs((inc.date - out.date).days)
-            if delta > tolerance_days:
-                continue
-            if best is None or delta < best[0]:
-                best = (delta, inc)
+    out_rank = [_rank(t) for t in outgoing]
+    in_rank = [_rank(t) for t in incoming]
+    by_amount: dict = {}
+    for i, inc in enumerate(incoming):
+        if inc.account_id and not is_deposit_hold(inc):
+            by_amount.setdefault(abs(inc.amount), []).append(i)
+    options: dict[int, list[int]] = {}
+    pairs = []
+    for o, out in enumerate(outgoing):
+        if not out.account_id or is_deposit_hold(out):
+            continue
+        near = sorted(
+            (abs((incoming[i].date - out.date).days), in_rank[i], i)
+            for i in by_amount.get(abs(out.amount), [])
+            if incoming[i].account_id != out.account_id
+            and abs((incoming[i].date - out.date).days) <= tolerance_days
+        )
+        options[o] = [i for _gap, _r, i in near]
+        pairs += [(gap, out_rank[o][0] + r[0], out_rank[o], r, o, i) for gap, r, i in near]
+    out_of: dict[int, int] = {}  # incoming index -> outgoing index
+    taken: set[int] = set()
+    # Closest dates first, over all legs, so a slow match never takes a same-day partner.
+    for *_key, o, i in sorted(pairs):
+        if o not in taken and i not in out_of:
+            out_of[i] = o
+            taken.add(o)
 
-        if best:
-            delta_days, matched_inc = best
-            matched_ids.add(matched_inc.id)
-            matched_ids.add(out.id)
-            matches.append(ReconciliationMatch(out, matched_inc, delta_days))
+    def _place(start: int) -> bool:
+        """Pair ``start``, moving already paired legs to other partners if needed."""
+        came_from: dict[int, int] = {}  # incoming index -> outgoing index that reached it
+        queue = [start]
+        for o in queue:  # breadth first: the queue grows while it is read
+            for i in options.get(o, []):
+                if i in came_from:
+                    continue
+                came_from[i] = o
+                if i in out_of:
+                    queue.append(out_of[i])
+                    continue
+                while True:  # free partner: shift every leg along the path
+                    prev = came_from[i]
+                    freed = next((k for k, v in out_of.items() if v == prev), None)
+                    out_of[i] = prev
+                    if prev == start:
+                        return True
+                    del out_of[freed]
+                    i = freed
+        return False
 
-    unmatched = [t for t in outgoing + incoming if t.id not in matched_ids]
+    for o in sorted(options, key=lambda k: out_rank[k]):
+        if o not in taken and _place(o):
+            taken.add(o)
+
+    matches = [
+        ReconciliationMatch(outgoing[o], incoming[i],
+                            abs((incoming[i].date - outgoing[o].date).days))
+        for i, o in sorted(out_of.items(), key=lambda p: p[1])
+    ]
+    unmatched = [t for o, t in enumerate(outgoing) if o not in taken]
+    unmatched += [t for i, t in enumerate(incoming) if i not in out_of]
     return matches, unmatched
 
 
