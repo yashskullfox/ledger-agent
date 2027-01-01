@@ -75,7 +75,7 @@ def cmd_quick_scan(folder: str | None = None, force: bool = False) -> None:
         print_error(f"Directory not found: {scan_dir}")
         return
 
-    pdf_files = sorted(scan_dir.rglob("*.pdf")) + sorted(scan_dir.rglob("*.PDF"))
+    pdf_files = sorted(set(scan_dir.rglob("*.pdf")) | set(scan_dir.rglob("*.PDF")))
     if not pdf_files:
         print_warning(f"No PDF files found in: {scan_dir}")
         return

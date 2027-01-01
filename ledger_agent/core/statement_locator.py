@@ -20,7 +20,7 @@ _REPO = Path(__file__).resolve().parents[2]
 _META_CACHE: dict[tuple[str, Path], tuple[str, str] | None] = {}
 _CACHE_VERSION = 1
 _PERSIST: dict | None = None
-_PERSIST_DIRTY = False
+_STATE = {"dirty": False}  # unsaved cache changes (a dict, so no 'global' is needed)
 
 
 def _enabled() -> bool:
@@ -70,6 +70,8 @@ def _salt() -> bytes:
         if v:
             return v
     except OSError:
+        # No readable salt yet (missing file, permissions, transient I/O): create one
+        # below, unless the cache is read-only.
         pass
     if _READ_ONLY:
         raise OSError("read-only locator cache has no salt")
@@ -100,27 +102,29 @@ def _load() -> dict:
                 if isinstance(ent, dict):
                     _PERSIST = ent
         except (OSError, ValueError):
+            # Persistence is best-effort: a missing, unreadable or malformed cache file
+            # just means a cold (empty) in-memory cache.
             pass
     return _PERSIST
 
 
 def flush() -> None:
-    global _PERSIST_DIRTY
-    if _READ_ONLY or not (_enabled() and _PERSIST_DIRTY and _PERSIST is not None):
+    if _READ_ONLY or not (_enabled() and _STATE["dirty"] and _PERSIST is not None):
         return
     try:
         _atomic_write(_cache_dir() / "statement_locator.json",
                       json.dumps({"v": _CACHE_VERSION, "entries": _PERSIST}).encode())
-        _PERSIST_DIRTY = False
+        _STATE["dirty"] = False
     except OSError:
+        # Persistence is best-effort: a failed write keeps the in-memory cache usable.
         pass
 
 
 def clear_cache() -> None:
-    global _PERSIST, _PERSIST_DIRTY
+    global _PERSIST
     _META_CACHE.clear()
     _PERSIST = None
-    _PERSIST_DIRTY = False
+    _STATE["dirty"] = False
 
 
 def _extract_text(path: Path) -> str | None:
@@ -152,7 +156,6 @@ def _pid(parser_cls) -> str:
 def _slot(parser_cls, path: Path) -> dict | None:
     """The persistent per-parser record for ``path`` (None when the cache is off or
     the file cannot be stat'ed).  A size/mtime change drops the whole file entry."""
-    global _PERSIST_DIRTY
     if not _enabled():
         return None
     try:
@@ -167,12 +170,11 @@ def _slot(parser_cls, path: Path) -> dict | None:
             or not isinstance(cur.get("p"), dict)):
         cur = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "p": {}}
         ent[key] = cur
-        _PERSIST_DIRTY = True
+        _STATE["dirty"] = True
     return cur["p"].setdefault(_pid(parser_cls), {})
 
 
 def _claims(parser_cls, path: Path) -> bool:
-    global _PERSIST_DIRTY
     slot = _slot(parser_cls, path)
     if slot is not None and isinstance(slot.get("can_parse"), bool):
         return slot["can_parse"]
@@ -180,13 +182,12 @@ def _claims(parser_cls, path: Path) -> bool:
     ok = text is not None and bool(parser_cls.can_parse(text))
     if slot is not None:
         slot["can_parse"] = ok
-        _PERSIST_DIRTY = True
+        _STATE["dirty"] = True
     return ok
 
 
 def _meta(parser_cls, path: Path) -> tuple[str, str] | None:
     """(period, account_key); the key is an HMAC, never the account string."""
-    global _PERSIST_DIRTY
     key = (_pid(parser_cls), path)
     if key in _META_CACHE:
         return _META_CACHE[key]
@@ -200,7 +201,7 @@ def _meta(parser_cls, path: Path) -> tuple[str, str] | None:
         if slot is not None:
             slot["statement_period"] = val[0] if val else None
             slot["account_key"] = val[1] if val else None
-            _PERSIST_DIRTY = True
+            _STATE["dirty"] = True
     _META_CACHE[key] = val
     return val
 
@@ -255,6 +256,8 @@ def roots_for(stored: str | Path | None, extra_roots: Iterable[Path] = ()) -> li
             if len(rel.parts) > 1:
                 roots.append(_REPO / rel.parts[0])
         except (OSError, ValueError):
+            # Best-effort root derivation: skip a stored path that cannot be resolved or
+            # lies outside the repo; the remaining roots still apply.
             pass
     try:
         from ledger_agent.core import config
@@ -273,6 +276,8 @@ def find_statement(parser_cls, statement_period: str, account_masked: str,
         if stored and Path(stored).is_file():
             return Path(stored)
     except OSError:
+        # The stored path may be unreadable (permissions, stale mount): fall back to
+        # content-based discovery below.
         pass
     return locate(parser_cls, statement_period, account_masked,
                   roots_for(stored, extra_roots))

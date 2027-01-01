@@ -48,36 +48,46 @@ may leave the host:
                     A marker-anchored group is redacted even if it looks like a
                     year (a real last-4 can be any 4 digits).  A bare "ending
                     1234" (e.g. "period ending 2025") is not a marker.
-    digit_run       8+ consecutive digits, or 3–6-digit groups joined by one
-                    consistent separator (single space or hyphen) totalling 8+
-                    digits ("1234 5678 9012", "1234-5678"), with no keyword
-                    needed.  Not matched:
-                      • decimal amounts — an ungrouped run of at most 10
-                        digits followed by "." or "," + digit (12345678.90) —
-                        and the fractional part of an amount; a longer run
-                        before a decimal point is still redacted;
-                      • currency-prefixed amounts ($12345678, € 12345678);
-                      • 8-digit dates — the digits parse as a valid YYYYMMDD,
-                        MMDDYYYY or DDMMYYYY date with year 1900–2099 (20260115,
-                        01152026, 2026-0115);
+    digit_run       Digit groups of ANY size joined by single spaces or hyphens
+                    totalling 7+ digits ("999-9999999", "12 3456 789"), and
+                    bare runs of 7+ digits, with no keyword needed.  Not
+                    matched:
+                      • decimal amounts (12345678.90, 1 234 567,89,
+                        12,345,678.00; an ungrouped integer part of at most 10
+                        digits) and the fractional part of an amount; a longer
+                        run before a decimal point is still redacted;
+                      • currency-prefixed amounts ($12345678, € 12 345 678);
+                      • dates — YYYY-MM-DD, DD-MM-YYYY, MM-DD-YYYY (also with
+                        spaces), YYYY-MM, and the 8-digit forms YYYYMMDD,
+                        MMDDYYYY, DDMMYYYY, 2026-0115 with year 1900–2099;
                       • compact timestamps YYYYMMDDHHMM[SS] with a valid date
-                        and time; ISO timestamps (2026-01-15T10:30:00) never form
-                        a candidate (2-digit groups);
-                      • two space-separated numbers ("2026 1500" is a year and
-                        an amount) — space-grouped forms need 3+ groups;
-                      • digits inside a hex id / UUID / digest (a run of 16+
-                        hex characters containing a letter a–f).
+                        and time, and the date part of ISO timestamps;
+                      • years — a run made only of years ("2025-2026"), and a
+                        year beside one space-separated number ("2026 1500" is a
+                        year and an amount; the number is judged on its own);
+                      • digits inside a hex id / UUID / digest (16+ hex
+                        characters containing a letter a–f) and the 8-character
+                        ``ref:`` error id.
                     Precedence: card, SSN, ZIP+4, phone, IBAN, … run first; on an
                     identical span their token wins, and a longer match from any
                     detector is replaced before a shorter one.
+    reference no.   4+ digits after a reference marker: REF / REFERENCE, ID,
+                    TRACE, CONF / CONFIRMATION, TXN, TRN, SEQ, NO. / NO: / NO#,
+                    #, :#, and es / de / fr forms (referencia, rastreo,
+                    confirmación, Referenz(nummer), Nr, Beleg, Bestätigung,
+                    référence, numéro, n°).  Same exclusions as digit_run; a lone
+                    year is kept.
+    brokerage form  2-3 digits, 6 digits and an optional 1-2 digit suffix joined by
+                    hyphens, optionally led by a letter (BROKERAGE_ACCOUNT_RE, C-29).
     Scopes          Both detectors run in every egress scope (openai, gemini,
                     anthropic, openai_compatible, ollama, ai_classification,
                     ai_context, mcp_response, unknown scopes), in memory_file
                     and in ``log`` (stderr / audit files): stderr is inherited
                     by the Java webapp, so it is treated as egress (P-15).
     audit_egress()  Blocks any payload that still contains a marker + 4-digit
-                    reference ("account_reference") or a bare digit run
-                    ("digit_run") — category only, never the value.
+                    account or reference number ("account_reference") or a digit
+                    run ("digit_run") — category only, never the value.  It and
+                    redact() share one span finder (_number_spans).
 
 Person and counterparty names (P-07) — heuristic, Unicode-aware, any language:
     Words           Letter (+ combining mark) runs of any script.  A word glued
@@ -144,7 +154,6 @@ import functools
 import json
 import logging as _logging
 import re
-import string
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -325,6 +334,12 @@ ACCOUNT_REF_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+# C-29: brokerage account numbers printed as 2-3 digits, 6 digits and an optional
+# 1-2 digit suffix, optionally led by one letter (shape 99-999999-9). The groups are
+# too short for _DIGIT_RUN_RE, so they need their own pattern. Shared with owner_draws.
+BROKERAGE_ACCOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9-])[A-Za-z]?(\d{2,3}-\d{6})(-\d{1,2})?(?![A-Za-z0-9]|-\d)")
+
 # Privacy-only extra markers (the firewall may be broader than owner_draws,
 # never narrower): bullet masks, "card/checking/savings ending 1234",
 # "last 4 (digits) 1234", and common non-English account words.
@@ -347,17 +362,52 @@ _MASKED_REF_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
-# ── Bare digit runs (P-05) ────────────────────────────────────────────────────
-# Either 8+ consecutive digits, or 3–6-digit groups joined by ONE consistent
-# separator (single space or single hyphen).  Filters in _bare_digit_runs().
-_DIGIT_RUN_RE = re.compile(
-    r"(?<!\d)"
-    r"(?:\d{3,6}(?P<sep>[ -])\d{3,6}(?:(?P=sep)\d{3,6}){0,4}"
-    r"|\d{8,})"
-    r"(?!\d)"
-)
+# ── Digit runs (P-05, P-19) ──────────────────────────────────────────────────
+# Digit groups of any size joined by single spaces / hyphens, 7+ digits in total.
+# Applied to the text with the excluded forms blanked out (_blank_excluded).
+_DIGIT_RUN_RE = re.compile(r"(?<!\d)\d+(?:[ -]\d+)*(?!\d)")
+_MIN_RUN_DIGITS = 7
 _CURRENCY_CHARS = "$€£¥₹"
-_HEX_ID_CHARS = frozenset(string.hexdigits + "-")
+
+# P-19: 4+ digits after a reference marker (REF, ID, TRACE, CONF, NO., #, es/de/fr).
+_REFERENCE_RE = re.compile(
+    r"""
+    (?:
+        (?<![^\W\d_])
+        (?: (?: reference | referencia | referenz(?:nummer)? | r[ée]f[ée]rence | r[ée]f | ref
+              | id | trace | rastreo | confirmation | confirmaci[oó]n | conf
+              | best[aä]tigung(?:snummer)? | txn | trn | seq | beleg(?:nummer|nr)?
+              | num[ée]ro | n[uú]mero | n[uú]m | nr | n\.?[º°] )
+            (?![^\W\d_])
+          | no(?=[.:\#]) )
+        (?: \s*(?:no|nr|num|number|nummer|n[uú]mero|code)(?![^\W\d_]) )?
+        [\s.:\#=-]*
+      | \#[\s.:-]*
+    )
+    (\d{4,}(?:[ -]\d+)*)(?!\d)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# Excluded forms.  Each match is blanked before the run / reference search.
+_YEAR = r"(?:19|20)\d\d"
+_EXCLUDED_RES: tuple[re.Pattern, ...] = (
+    # currency-prefixed amounts
+    re.compile(r"[" + _CURRENCY_CHARS + r"]\s?-?(?:\d{1,3}(?:[ ,.]\d{3})+(?!\d)|\d+)(?:[.,]\d+)?"),
+    # grouped decimal amounts: 12,345,678.00 / 1 234 567,89
+    re.compile(r"(?<![\d.,-])\d{1,3}([,. \u00a0\u202f])\d{3}(?:\1\d{3})*[.,]\d{1,2}(?!\d)"),
+    # ungrouped decimal amounts (≤10 integer digits) and any fractional part
+    re.compile(r"(?<!\d)(?<!\d-)\d{1,10}[.,]\d+"),
+    re.compile(r"(?<=\d[.,])\d+"),
+    # separated dates, and a statement period YYYY-MM
+    re.compile(r"(?<!\d)" + _YEAR + r"([-/. ])(?:0?[1-9]|1[0-2])\1(?:3[01]|[12]\d|0?[1-9])(?!\d)"),
+    re.compile(r"(?<!\d)(?:(?:3[01]|[12]\d|0?[1-9])([-/. ])(?:1[0-2]|0?[1-9])\1"
+               r"|(?:1[0-2]|0?[1-9])([-/. ])(?:3[01]|[12]\d|0?[1-9])\2)" + _YEAR + r"(?!\d)"),
+    re.compile(r"(?<![\d-])" + _YEAR + r"-(?:0[1-9]|1[0-2])(?!\d|-\d)"),
+)
+_COMPACT_DATE_RE = re.compile(r"(?<!\d)(?:\d{14}|\d{12}|\d{8})(?!\d)")
+_HEX_TOKEN_RE = re.compile(r"(?<![^\W_])[0-9A-Fa-f]+(?:-[0-9A-Fa-f]+)*(?![^\W_])")
+_ERROR_REF_RE = re.compile(r"(?<=\bref:)(?=\d*[a-f])[0-9a-f]{8}(?![0-9A-Za-z])")
 
 # ── Email ─────────────────────────────────────────────────────────────────────
 
@@ -573,13 +623,14 @@ def _detect_account_numbers(text: str) -> list[tuple[str, str]]:
 def _detect_masked_accounts(text: str) -> list[tuple[str, str]]:
     """Marker-anchored partial / masked references (``x1234``, ``*1234``, …).
 
-    The whole match (marker + digits) is replaced.  The token key is the digits,
-    so ``x1234`` and ``acct 1234`` share one token, and a full number found
-    here or by _detect_account_numbers / _detect_digit_runs gets the same token.
+    The whole match (marker + digits, and any digit groups joined to them) is
+    replaced.  The token key is the digits, so ``x1234`` and ``acct 1234`` share
+    one token, and a full number found here or by _detect_account_numbers /
+    _detect_digit_runs gets the same token.
     """
     return [
-        (m.group(0), _stable_token("ACCT", m.group(1)))
-        for m in _MASKED_REF_RE.finditer(text)
+        (text[s:e], _stable_token("ACCT", re.sub(r"\D", "", text[n:e])))
+        for s, e, n, kind in _number_spans(text) if kind == "marker"
     ]
 
 
@@ -613,71 +664,106 @@ def _is_compact_timestamp(d: str) -> bool:
         return False
 
 
-def _in_hex_identifier(text: str, start: int, end: int) -> bool:
-    """True when the digits sit inside a hex id / UUID / digest (≥16 hex chars)."""
-    lo, hi = start, end
-    while lo > 0 and text[lo - 1] in _HEX_ID_CHARS:
-        lo -= 1
-    while hi < len(text) and text[hi] in _HEX_ID_CHARS:
-        hi += 1
-    if (lo > 0 and text[lo - 1].isalnum()) or (hi < len(text) and text[hi].isalnum()):
-        return False  # part of a longer alphanumeric word, not a pure hex id
-    token = text[lo:hi]
-    compact = token.replace("-", "")
-    return len(compact) >= 16 and any(c in "abcdefABCDEF" for c in compact)
+def _blank_excluded(text: str) -> str:
+    """``text`` with every excluded number form replaced by "|" (same length)."""
+    def blank(m: re.Match) -> str:
+        return "|" * len(m.group(0))
+
+    def hex_id(m: re.Match) -> str:
+        compact = m.group(0).replace("-", "")
+        is_id = len(compact) >= 16 and any(c in "abcdefABCDEF" for c in compact)
+        return blank(m) if is_id else m.group(0)
+
+    def compact_date(m: re.Match) -> str:
+        d = m.group(0)
+        return blank(m) if (_is_date8(d) if len(d) == 8 else _is_compact_timestamp(d)) else d
+
+    text = _ERROR_REF_RE.sub(blank, _HEX_TOKEN_RE.sub(hex_id, text))
+    for pat in _EXCLUDED_RES:
+        text = pat.sub(blank, text)
+    return _COMPACT_DATE_RE.sub(compact_date, text)
 
 
-def _bare_digit_runs(text: str) -> list[tuple[str, str]]:
-    """(raw match, digits) for every bare 8+ digit run that is not excluded.
+def _is_year(group: str) -> bool:
+    return len(group) == 4 and group[:2] in ("19", "20")
 
-    Exclusions (see module docstring "Account numbers"): decimal amounts and
-    currency-prefixed amounts, 8-digit dates, compact timestamps, two
-    space-separated numbers, and digits inside a hex id / UUID / digest.
+
+def _run_span(m: re.Match) -> tuple[int, int] | None:
+    """The part of a joined-digit match that is an account-like number, or None."""
+    groups = re.findall(r"\d+", m.group(0))
+    start, end = m.span()
+    if all(_is_year(g) for g in groups):
+        return None
+    if len(groups) == 2:
+        if len(groups[0]) == len(groups[1]) == 4 and _is_date8("".join(groups)):
+            return None  # 2026-0115
+        if " " in m.group(0):  # "2026 1234567": judge the non-year number alone
+            if _is_year(groups[0]):
+                start, groups = end - len(groups[1]), groups[1:]
+            elif _is_year(groups[1]):
+                end, groups = start + len(groups[0]), groups[:1]
+    if sum(len(g) for g in groups) < _MIN_RUN_DIGITS:
+        return None
+    return start, end
+
+
+def _number_spans(text: str) -> list[tuple[int, int, int, str]]:
+    """(start, end, number start, kind) for every account / reference number.
+
+    The single finder behind redact() and audit_egress().  ``kind`` is
+    "marker" (account marker or brokerage form), "run" or "reference".
+    Overlapping hits are merged, so no tail of a longer number is left behind.
     """
-    out: list[tuple[str, str]] = []
-    for m in _DIGIT_RUN_RE.finditer(text):
-        raw = m.group(0)
-        digits = re.sub(r"\D", "", raw)
-        if len(digits) < 8:
-            continue
-        s, e = m.span()
-        sep = m.group("sep")
-        if sep == " " and raw.count(" ") < 2:
-            continue  # "2026 1500" — two values, not one grouped number
-        if (len(digits) <= 10 and sep is None and e + 1 < len(text)
-                and text[e] in ".," and text[e + 1].isdigit()):
-            continue  # 12345678.90 — decimal amount (≤10 integer digits)
-        if s >= 2 and text[s - 1] in ".," and text[s - 2].isdigit():
-            continue  # fractional part of an amount
-        before = text[max(0, s - 2):s].strip()
-        if before and before[-1] in _CURRENCY_CHARS:
-            continue  # $12345678 — amount
-        if len(digits) == 8 and _is_date8(digits):
-            continue  # 20260115 / 01152026 / 2026-0115
-        if _is_compact_timestamp(digits):
-            continue  # YYYYMMDDHHMM[SS]
-        if sep != " " and _in_hex_identifier(text, s, e):
-            continue  # transaction id / UUID / sha digest
-        out.append((raw, digits))
-    return out
+    blanked = _blank_excluded(text)
+    found: list[tuple[int, int, int, str]] = []
+    for m in _MASKED_REF_RE.finditer(text):
+        found.append((m.start(), m.end(), m.start(1), "marker"))
+    for m in BROKERAGE_ACCOUNT_RE.finditer(text):
+        found.append((m.start(), m.end(), m.start(), "marker"))
+    for m in _DIGIT_RUN_RE.finditer(blanked):
+        span = _run_span(m)
+        if span:
+            found.append((*span, span[0], "run"))
+    runs = [(s, e) for s, e, _n, kind in found if kind == "run"]
+    for m in _REFERENCE_RE.finditer(blanked):
+        groups = re.findall(r"\d+", m.group(1))
+        # a number the run rule already covers is left to it, so that a more
+        # specific detector (SSN, phone, …) keeps its own token
+        covered = any(s <= m.start(1) and e >= m.end(1) for s, e in runs)
+        if not covered and not all(_is_year(g) for g in groups):
+            found.append((m.start(), m.end(), m.start(1), "reference"))
+
+    merged: list[tuple[int, int, int, str]] = []
+    for start, end, num, kind in sorted(found):
+        if merged and start < merged[-1][1]:
+            s0, e0, n0, k0 = merged[-1]
+            merged[-1] = (s0, max(e0, end), min(n0, num),
+                          k0 if k0 == "marker" or kind != "marker" else kind)
+        else:
+            merged.append((start, end, num, kind))
+    return merged
 
 
 def _detect_digit_runs(text: str) -> list[tuple[str, str]]:
-    """Bare 8+ digit runs (optionally grouped) without an account keyword."""
-    return [(raw, _stable_token("ACCT", digits)) for raw, digits in _bare_digit_runs(text)]
+    """Account / reference numbers, with or without a marker (_number_spans)."""
+    return [
+        (text[s:e], _stable_token("ACCT", re.sub(r"\D", "", text[n:e])))
+        for s, e, n, _kind in _number_spans(text)
+    ]
 
 
 def contains_account_reference(text: str) -> str | None:
     """Category of the first account-number leak in ``text``, or None.
 
-    ``"account_reference"`` for a marker + 4-digit form, ``"digit_run"`` for a
-    bare 8+ digit run.  Never returns the matched value.
+    ``"account_reference"`` for a marker + number form, ``"digit_run"`` for a
+    7+ digit run.  Never returns the matched value.
     """
-    if _MASKED_REF_RE.search(text):
+    kinds = {kind for *_span, kind in _number_spans(text)}
+    if "marker" in kinds:
         return "account_reference"
-    if _bare_digit_runs(text):
+    if "run" in kinds:
         return "digit_run"
-    return None
+    return "account_reference" if kinds else None
 
 
 # ── Opaque error refs (P-15) ──────────────────────────────────────────────────
@@ -1632,6 +1718,28 @@ def _require_protected_names() -> None:
         )
 
 
+class ProtectedNamesNotConfiguredError(PrivacyLeakError):
+    """C-33: no remote AI request until the names to mask are known."""
+
+
+def protected_names_configured() -> bool:
+    """True when the company's name and two partner names are known to the firewall.
+
+    A placeholder such as "Entity" or "Partner A" does not count.
+    """
+    kinds = [kind for kind, _name in get_protected_names()]
+    return kinds.count("entity") >= 1 and kinds.count("person") >= 2
+
+
+def require_configured_names() -> None:
+    """Fail closed: a name nobody told the firewall about cannot be masked."""
+    if not protected_names_configured():
+        raise ProtectedNamesNotConfiguredError(
+            "Remote AI is blocked: set FI_PRIVACY_ENTITY_NAME, FI_PARTNER_1_NAME and "
+            "FI_PARTNER_2_NAME so these names can be masked. Local classification is used."
+        )
+
+
 def refresh_protected_names() -> None:
     """Drop cached protected names (call after entity changes or in tests)."""
     _DbNames.key, _DbNames.names, _DbNames.unavailable = None, (), False
@@ -1947,7 +2055,8 @@ def redact(
     from ledger_agent.core.config import AI_EGRESS_MODE, AI_EGRESS_MODE_ACK
 
     # ── passthrough mode ──────────────────────────────────────────────────────
-    if AI_EGRESS_MODE == "passthrough":
+    # It concerns text sent to an AI only: the audit log on disk is always redacted.
+    if AI_EGRESS_MODE == "passthrough" and scope != "log":
         if AI_EGRESS_MODE_ACK != "I_understand_the_risk":
             raise RuntimeError(
                 "FI_AI_EGRESS_MODE=passthrough requires "
@@ -2060,6 +2169,13 @@ def redact(
         if "***" not in token:
             mapping[token] = orig
 
+    # P-19: an earlier, partly overlapping replacement can leave the tail of a
+    # number behind; one more pass keeps redact() in step with audit_egress().
+    if "digit_run" in detectors:
+        for orig, token in _detect_digit_runs(safe):
+            safe = safe.replace(orig, token)
+            mapping[token] = orig
+
     # ── strict mode: post-sweep for any digit-run ≥ 7 ────────────────────────
     if AI_EGRESS_MODE == "strict":
         if re.search(r"\d{7,}", safe):
@@ -2141,6 +2257,9 @@ def unredact_result(result: dict[str, Any], mapping: RedactionMap) -> dict[str, 
 
 # ── audit_egress() — hard pre-flight check ───────────────────────────────────
 
+_JSON_SPACE_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\([nrt])")
+
+
 def audit_egress(payload: Any) -> None:
     """
     Hard pre-flight check immediately before any outbound HTTP call.
@@ -2192,7 +2311,12 @@ def audit_egress(payload: Any) -> None:
     # Scanned on the unescaped copy so "\\uXXXX" escapes cannot fake a digit
     # run.  Category only — never the value.
     try:
-        acct_category = contains_account_reference(text_unicode)
+        scan = text_unicode
+        if isinstance(payload, (dict, list)):
+            # "\\nREF 1234" must read as a newline, not as the word "nREF".
+            scan = _JSON_SPACE_ESCAPE_RE.sub(
+                lambda m: m.group(1) + {"n": "\n", "r": "\r", "t": "\t"}[m.group(2)], scan)
+        acct_category = contains_account_reference(scan)
     except Exception as exc:  # noqa: BLE001 — fail closed
         raise PrivacyLeakError(
             "audit_egress: account-number check failed. Blocked."
@@ -2265,5 +2389,6 @@ def privacy_status() -> dict[str, Any]:
         "detector_categories": len(_ALL_DETECTORS),
         "session_tokens_issued": sum(_session_counters.values()),
         "allowlist_entries": len(_load_allowlist()),
+        "remote_ai_names_configured": protected_names_configured(),
         "recent_egress_events": _egress_event_log[-_MAX_EVENT_LOG:],
     }

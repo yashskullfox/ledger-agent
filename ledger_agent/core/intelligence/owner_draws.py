@@ -21,6 +21,10 @@ classifier:
   transfer), or tags an outgoing transfer to an unlisted, non-entity account
   with ``owner_draw_candidate`` (coding unchanged) for the self-audit.
 
+C-29 / D15: money that comes in from a listed owner account is a capital contribution
+(COA 3010). Brokerage account numbers of the shape ``99-999999-9`` are also recognised;
+their "last 4" are the last 4 digits of the whole number, suffix included.
+
 The matched digits are never logged or echoed.
 """
 from __future__ import annotations
@@ -29,10 +33,12 @@ import re
 from collections.abc import Iterable
 
 from ledger_agent.core.models import Transaction, TransactionType
-from ledger_agent.core.privacy import ACCOUNT_REF_RE
+from ledger_agent.core.privacy import ACCOUNT_REF_RE, BROKERAGE_ACCOUNT_RE
 
 OWNER_DRAW_CODE = "3040"
 OWNER_DRAW_NAME = "Members Distributions / Owner Draws"
+OWNER_CONTRIBUTION_CODE = "3010"
+OWNER_CONTRIBUTION_NAME = "Members Capital Contributions"
 OWNER_DRAW_CANDIDATE_TAG = "owner_draw_candidate"
 TRANSFER_CODE = "9000"
 
@@ -115,10 +121,26 @@ _ACCOUNT_REF_RE = ACCOUNT_REF_RE
 
 
 def account_refs(text: str) -> list[str]:
-    """Return every marker-preceded 4-digit account reference in ``text``."""
+    """Last 4 digits of every account reference in ``text``.
+
+    Marker-preceded 4-digit groups and full brokerage numbers (``99-999999-9``).
+    """
     if not text:
         return []
-    return [m.group(1) for m in _ACCOUNT_REF_RE.finditer(text)]
+    refs = [m.group(1) for m in _ACCOUNT_REF_RE.finditer(text)]
+    return refs + [_last4(m.group(0)) for m in BROKERAGE_ACCOUNT_RE.finditer(text)]
+
+
+def _own_refs(text: str, own: frozenset[str]) -> set[str]:
+    """References in ``text`` that name one of the entity's ``own`` accounts.
+
+    Statements print the same brokerage account with or without its suffix, so a
+    full number is the entity's own when either form ends in a known last-4.
+    """
+    hits = {r for r in account_refs(text) if r in own}
+    hits |= {_last4(m.group(0)) for m in BROKERAGE_ACCOUNT_RE.finditer(text)
+             if _last4(m.group(1)) in own}
+    return hits
 
 
 def _last4(masked: str) -> str:
@@ -165,6 +187,24 @@ def is_listed_owner_draw(txn: Transaction, context: str = "") -> bool:
     return any(r in OWNER_DRAW_LAST4 for r in account_refs(_match_text(txn, context)))
 
 
+# Cash movements only: a dividend, trade or interest row is never a contribution.
+_CASH_IN_TYPES = (TransactionType.TRANSFER_IN, TransactionType.CREDIT)
+
+
+def is_listed_owner_contribution(txn: Transaction, context: str = "") -> bool:
+    """True when ``txn`` is a cash inflow from a listed owner account (C-29 / D15)."""
+    if (not OWNER_DRAW_LAST4 or txn.amount <= 0
+            or txn.transaction_type not in _CASH_IN_TYPES):
+        return False
+    return any(r in OWNER_DRAW_LAST4 for r in account_refs(_match_text(txn, context)))
+
+
+def _attribute_partner(txn: Transaction, refs: list[str]) -> None:
+    partners = {PARTNER_BY_LAST4[r] for r in refs if r in PARTNER_BY_LAST4}
+    if len(partners) == 1 and partner_tag(txn) is None:  # ambiguous -> unattributed
+        txn.tags = [*txn.tags, PARTNER_TAG_PREFIX + next(iter(partners))]
+
+
 def _is_transfer_like(txn: Transaction) -> bool:
     return (
         txn.is_transfer
@@ -181,7 +221,8 @@ def apply_owner_draw_rule(
 ) -> str | None:
     """Apply the D2 owner-draw rule to one transaction, in place.
 
-    Returns ``"draw"`` (recoded to 3040, not a transfer), ``"candidate"`` (outgoing
+    Returns ``"draw"`` (recoded to 3040, not a transfer), ``"contribution"`` (inflow
+    from a listed account, recoded to 3010, not a transfer), ``"candidate"`` (outgoing
     transfer to an unlisted account outside the entity; coding unchanged, tagged
     ``owner_draw_candidate``) or ``None`` (untouched).
 
@@ -189,9 +230,17 @@ def apply_owner_draw_rule(
     for account references. ``own_last4`` is the entity's own accounts; when None
     it is looked up lazily from the DB (only if a candidate needs ruling out).
     """
+    text = _match_text(txn, context)
+    if is_listed_owner_contribution(txn, context):
+        txn.coa_code = OWNER_CONTRIBUTION_CODE
+        txn.coa_name = OWNER_CONTRIBUTION_NAME
+        txn.is_transfer = False
+        txn.transaction_type = TransactionType.CREDIT
+        _attribute_partner(txn, account_refs(text))
+        return "contribution"
     if txn.amount >= 0:
         return None
-    refs = account_refs(_match_text(txn, context))
+    refs = account_refs(text)
     if not refs:
         return None
     if any(r in OWNER_DRAW_LAST4 for r in refs):
@@ -202,9 +251,7 @@ def apply_owner_draw_rule(
             txn.transaction_type = TransactionType.DEBIT
         if OWNER_DRAW_CANDIDATE_TAG in txn.tags:
             txn.tags = [t for t in txn.tags if t != OWNER_DRAW_CANDIDATE_TAG]
-        partners = {PARTNER_BY_LAST4[r] for r in refs if r in PARTNER_BY_LAST4}
-        if len(partners) == 1 and partner_tag(txn) is None:  # ambiguous -> unattributed
-            txn.tags = [*txn.tags, PARTNER_TAG_PREFIX + next(iter(partners))]
+        _attribute_partner(txn, refs)
         return "draw"
     if not _is_transfer_like(txn):
         return None
@@ -213,7 +260,7 @@ def apply_owner_draw_rule(
         if own_last4 is not None
         else known_account_last4(txn.account_id or None)
     )
-    if all(r in own for r in refs):
+    if set(refs) <= _own_refs(text, own):
         return None  # transfer between the entity's own accounts
     if OWNER_DRAW_CANDIDATE_TAG not in txn.tags:
         txn.tags = [*txn.tags, OWNER_DRAW_CANDIDATE_TAG]

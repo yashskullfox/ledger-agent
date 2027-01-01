@@ -15,6 +15,9 @@ Usage:
                                                  # above + release.yml smoke steps + a clean-tree
                                                  # venv run (ruff, pytest, webapp ITs; JDK 21 found
                                                  # via FI_JDK21_HOME, JAVA_HOME, java_home, PATH)
+  python scripts/verify.py --committed           # ONLY: ruff + pytest on what HEAD contains (what CI
+                                                 # checks out), and name uncommitted source files
+  python scripts/verify.py --committed index     # same for the staged files, before committing
   python scripts/verify.py --quick               # ignore tests/integration in the pytest run
 
 Never prints values: test tails, counts and hashes only.
@@ -29,6 +32,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -282,6 +286,73 @@ def _release_checks(py: str) -> bool:
     return ok
 
 
+_SOURCE_DIRS = ("ledger_agent/", "scripts/", "tests/", "packaging/", "config/", ".github/")
+
+
+def _export(ref: str, dest: Path, repo: Path = ROOT) -> bool:
+    """Write the files of *ref* (a commit, or "index" for the staged files) to *dest*."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if ref == "index":
+        return subprocess.run(["git", "checkout-index", "-a", f"--prefix={dest.as_posix()}/"],
+                              cwd=repo, capture_output=True).returncode == 0
+    tar = dest.parent / "export.tar"
+    if subprocess.run(["git", "archive", "--format=tar", "-o", str(tar), ref, "--"], cwd=repo,
+                      capture_output=True).returncode:
+        return False
+    with tarfile.open(tar) as t:
+        t.extractall(dest, filter="data")  # our own repository's archive
+    return True
+
+
+def _left_out(ref: str, repo: Path = ROOT) -> list[str]:
+    """Source files on disk that *ref* lacks or holds in another version."""
+    diff = ["git", "diff", "--name-only", "-z"] + ([] if ref == "index" else [ref, "--"])
+    out: set[str] = set()
+    for cmd in (diff, ["git", "ls-files", "-z", "--others", "--exclude-standard"]):
+        p = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, encoding="utf-8")
+        out |= {f for f in p.stdout.split("\0") if f.startswith(_SOURCE_DIRS)}
+    return sorted(out)
+
+
+def _missing_workflow_scripts(tree: Path) -> list[str]:
+    """Scripts the workflows call that the exported tree does not contain."""
+    used: set[str] = set()
+    for wf in sorted((tree / ".github" / "workflows").glob("*.yml")):
+        used |= set(re.findall(r"(?<![\w./-])(?:\.github/)?scripts/[\w.-]+\.(?:py|sh)\b",
+                               wf.read_text(encoding="utf-8")))
+    return sorted(f for f in used if not (tree / f).is_file())
+
+
+def _committed_checks(ref: str) -> bool:
+    """X-25: test the commit itself. The --release clean tree also copies untracked files, so
+    it passed while commit 335c8fe lacked 24 of them."""
+    left = _left_out(ref)
+    print(f"{'left out:':<13}{len(left)} source files on disk differ from or are not in {ref}",
+          flush=True)
+    for f in left[:30]:
+        print(f"{'':<13}{f}", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        tree, home = d / "tree", d / "home"
+        home.mkdir()
+        if not _export(ref, tree):
+            print(f"{'export:':<13}FAILED", flush=True)
+            return False
+        missing = _missing_workflow_scripts(tree)
+        print(f"{'workflows:':<13}{len(missing)} called scripts missing", flush=True)
+        for f in missing:
+            print(f"{'':<13}{f}", flush=True)
+        # PYTHONPATH puts the export ahead of the editable install of the working tree.
+        env = {"PATH": _SYS_PATH, "HOME": str(home), "PYTHONPATH": str(tree),
+               "FI_AUDIT_DISABLED": "1", "PYTHONNOUSERSITE": "1"}
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        ok = _step("ruff:", [sys.executable, "-m", "ruff", "check", "."], tree, env)
+        ok &= _step("pytest:", [sys.executable, "-m", "pytest", "-q", "-rfE", "-p",
+                                "no:cacheprovider"], tree, env)
+    return ok and not missing
+
+
 def _print_int_arch(junit: Path) -> bool:
     """int+arch counts from the single pytest run's junit XML (counts only, no messages)."""
     try:
@@ -310,7 +381,13 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--release", action="store_true",
                     help="also run the release.yml smoke steps (X-14) after the normal checks")
+    ap.add_argument("--committed", nargs="?", const="HEAD", default=None, metavar="REF",
+                    help="only test what REF (default HEAD, or 'index' = staged) contains")
     a = ap.parse_args()
+    if a.committed:
+        ok = _committed_checks(a.committed)
+        print("RESULT:      " + ("PASS" if ok else "FAIL"))
+        return 0 if ok else 1
     py = sys.executable
     ok = True
     t0 = time.monotonic()

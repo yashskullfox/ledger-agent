@@ -305,20 +305,80 @@ def test_transfer_matching_unmatched_leg_warns():
     assert r.details[0]["kind"] == "unmatched" and r.details[0]["account_id"] == CHK
 
 
-def test_transfer_matching_same_account_legs_are_unmatched():
-    """R-03: reconcile() never pairs two legs in one account — both come back unmatched."""
+def test_transfer_matching_same_account_reversal_reported_apart():
+    """C-27: reconcile() never pairs one account's legs; an in/out pair is a reversal."""
     from ledger_agent.core.accounting.self_audit import check_transfer_matching
 
     legs = _xfer_pair(CHK, CHK) + _xfer_pair(CHK, CHK2, amount="200.00")
     r = check_transfer_matching(legs)
+    assert r.status == "pass"
+    assert r.summary.startswith("1 transfer pair(s) matched across accounts, 0 unmatched")
+    assert "1 same-account reversal pair(s)" in r.summary
+    assert r.details == [{
+        "kind": "same_account_reversal", "account_id": CHK, "period": f"{FY}-01",
+        "out_date": f"{FY}-01-10", "in_date": f"{FY}-01-11", "amount": "500.00",
+        "resolved_by": "unique",
+    }]
+
+
+def test_transfer_matching_same_account_unflagged_leg_stays_unmatched():
+    from ledger_agent.core.accounting.self_audit import check_transfer_matching
+
+    legs = _xfer_pair(CHK, CHK)
+    legs[1].is_transfer = False
+    r = check_transfer_matching(legs)
     assert r.status == "warn"
-    assert r.summary.startswith("1 transfer pair(s) matched across accounts, 2 unmatched")
-    assert "within the same account" not in r.summary
-    assert not [d for d in r.details if d["kind"] == "same_account_pair"]
-    unmatched = [d for d in r.details if d["kind"] == "unmatched"]
-    assert [(d["account_id"], d["amount"]) for d in unmatched] == [
-        (CHK, "-500.00"), (CHK, "500.00"),
-    ]
+    assert [d["kind"] for d in r.details] == ["unmatched"]
+
+
+def _leg(amount, day, account=CHK):
+    from ledger_agent.core.models import TransactionType
+
+    ttype = (TransactionType.TRANSFER_OUT if amount.startswith("-")
+             else TransactionType.TRANSFER_IN)
+    return _txn(account, f"{FY}-01", amount, coa="9000", ttype=ttype, day=day, is_transfer=True)
+
+
+def test_reversal_repeated_amount_pairs_nearest_date():
+    from ledger_agent.core.accounting.self_audit import check_transfer_matching
+
+    legs = [_leg("500", 1), _leg("-500", 2), _leg("500", 4)]
+    r = check_transfer_matching(legs)
+    assert r.status == "warn"
+    assert [(d["kind"], d.get("date")) for d in r.details] == [
+        ("unmatched", f"{FY}-01-04"), ("same_account_reversal", None)]
+    assert r.details[1]["in_date"] == f"{FY}-01-01"
+    assert r.details[1]["resolved_by"] == "nearest_date"
+
+
+def test_reversal_two_in_two_out_makes_two_pairs():
+    from ledger_agent.core.accounting.self_audit import same_account_reversals
+
+    legs = [_leg("500", 1), _leg("500", 1), _leg("-500", 2), _leg("-500", 3)]
+    pairs = same_account_reversals(legs)
+    assert len(pairs) == 2 and len({t.id for p in pairs for t in p}) == 4
+    assert {p.resolved_by for p in pairs} == {"nearest_date"}
+
+
+def test_reversal_never_pairs_across_accounts():
+    from ledger_agent.core.accounting.self_audit import same_account_reversals
+
+    legs = [_leg("500", 1), _leg("500", 2), _leg("-500", 1, CHK2), _leg("-500", 2, CHK2)]
+    assert same_account_reversals(legs) == []
+
+
+def test_reversal_is_deterministic_across_input_order():
+    from itertools import permutations
+
+    from ledger_agent.core.accounting.self_audit import same_account_reversals
+
+    legs = [_leg("500", 1), _leg("500", 3), _leg("-500", 2), _leg("-500", 2), _leg("500", 3)]
+    results = {
+        frozenset((o.id, i.id) for o, i in same_account_reversals(list(order)))
+        for order in permutations(legs)
+    }
+    # Equal gaps: the earlier date wins, then the lowest ids.
+    assert results == {frozenset({(legs[2].id, legs[0].id), (legs[3].id, legs[1].id)})}
 
 
 def test_transfer_matching_reports_untyped_transfer_legs():
@@ -643,6 +703,64 @@ def test_equity_rollforward_missing_transaction_warns_with_amount(adb):
     r = _eq()
     assert r.status == "warn"
     assert r.details[0]["unexplained"] == "-50.00"
+
+
+def _audit_eq():
+    from ledger_agent.core import api
+
+    return next(c for c in api.audit_year(FY)["checks"] if c["name"] == "equity_rollforward")
+
+
+def test_equity_rollforward_warn_explained_by_unpaired_leg_not_paired(adb):
+    _clean_full_year()
+    _insert(_txn(CHK, f"{FY}-12", "-50.00", coa="9000", is_transfer=True))
+    _insert(_txn(CHK, f"{FY}-12", "-75.00", coa="9000", is_transfer=True, day=20))
+    _insert(_txn(CHK2, f"{FY}-12", "75.00", coa="9000", is_transfer=True, day=20))
+    _snap(CHK, f"{FY}-12", "830.00", beg="890.00")
+    r = _audit_eq()
+    assert r["status"] == "warn"
+    assert r["details"][0]["unexplained"] == "-50.00"
+    assert r["details"][0]["explained_by_uncounted"] is True
+    assert r["details"][1:] == [
+        {"kind": "uncounted", "class": "transfer_unpaired", "rows": 1, "amount": "-50.00"}
+    ]
+    assert "of which: 1 unpaired transfer legs;" in r["summary"]
+
+
+def test_equity_rollforward_same_account_reversal_is_its_own_class(adb):
+    _clean_full_year()
+    _insert(_txn(CHK, f"{FY}-12", "-75.00", coa="9000", is_transfer=True, day=20))
+    _insert(_txn(CHK, f"{FY}-12", "75.00", coa="9000", is_transfer=True, day=22))
+    _insert(_txn(CHK, f"{FY}-12", "-50.00", coa="9000", is_transfer=True))
+    _snap(CHK, f"{FY}-12", "830.00", beg="890.00")
+    r = _audit_eq()
+    assert r["details"][0]["explained_by_uncounted"] is True
+    assert [(d["class"], d["rows"], d["amount"]) for d in r["details"][1:]] == [
+        ("transfer_unpaired", 1, "-50.00"), ("transfer_reversal", 2, "0.00")
+    ]
+    assert ("of which: 1 unpaired transfer legs, "
+            "2 same-account reversal legs (net to zero);") in r["summary"]
+
+
+def test_equity_rollforward_warn_uncounted_classes_not_explaining(adb):
+    _clean_full_year()
+    _insert(_txn(CHK, f"{FY}-12", "-20.00", coa="1500"))
+    _insert(_txn(CHK, f"{FY}-12", "-5.00", coa="9999"))
+    _snap(CHK, f"{FY}-12", "800.00", beg="890.00")  # 80.00 gone, only 25.00 has rows
+    r = _audit_eq()
+    assert r["details"][0]["explained_by_uncounted"] is False
+    assert [(d["class"], d["rows"], d["amount"]) for d in r["details"][1:]] == [
+        ("1xxx", 1, "-20.00"), ("9999", 1, "-5.00")
+    ]
+    assert "1 balance-sheet-coded rows, 1 suspense rows;" in r["summary"]
+
+
+def test_equity_rollforward_pass_adds_no_uncounted_details(adb):
+    _clean_full_year()
+    r = _audit_eq()
+    assert r["status"] == "pass" and len(r["details"]) == 1
+    assert "explained_by_uncounted" not in r["details"][0]
+    assert "of which" not in r["summary"]
 
 
 def test_equity_rollforward_no_prior_year_not_applicable(adb):

@@ -3,6 +3,7 @@ tests/conftest.py  –  Shared pytest fixtures for FinancialIntelligence
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import tempfile
@@ -32,6 +33,10 @@ def pytest_configure(config):
     global _TEST_TMP_DIR
     tmp = Path(tempfile.mkdtemp(prefix="fi_test_"))
     _TEST_TMP_DIR = tmp
+    if "ledger_agent.core.config" in sys.modules:
+        # Imported too early (a plugin, for example): its paths already point at the real
+        # data folder, and tests would write there.
+        pytest.exit("ledger_agent was imported before the test paths were set", returncode=3)
     os.environ.setdefault("FI_DATA_DIR", str(tmp))
     os.environ.setdefault("FI_DB_PATH", str(tmp / "test.db"))
     os.environ.setdefault("FI_MEMORY_FILE", str(tmp / "test_memory.json"))
@@ -203,3 +208,12 @@ BANK_X2_REAL_AVAILABLE = _sample_is_real("bank_x2_sample")
 BROKER_Z_REAL_AVAILABLE = _sample_is_real("broker_z_sample")
 BANK_X4_CHECKING_REAL_AVAILABLE = _sample_is_real("bank_x4_checking_sample")
 BANK_X4_CC_REAL_AVAILABLE = _sample_is_real("bank_x4_creditcard_sample")
+
+
+@pytest.fixture(autouse=True)
+def _logging_enabled_per_test():
+    """scripts/goal_check.py disables logging when imported (real-data safety). Reset the
+    process-wide disable level around every test so that import never silences other tests."""
+    logging.disable(logging.NOTSET)
+    yield
+    logging.disable(logging.NOTSET)

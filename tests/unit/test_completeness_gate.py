@@ -16,7 +16,8 @@ import pytest
 from tests.unit.test_tax_basis_display import FY, _month, _new_db
 
 FIXED = (
-    "Fiscal year is not complete: statements missing for some months; "
+    "Fiscal year is not complete: statements missing for some months, "
+    "or not matching the books; "
     "pass allow_partial=True for provisional figures"
 )
 

@@ -52,12 +52,12 @@ from ledger_agent.core.config import DATA_DIR
 
 # Defaults hang off the canonical data dir (honours FI_DATA_DIR) so transient
 # files land next to the DB/exports rather than inside the installed package.
-_RAW_CACHE_DIR = Path(os.environ.get(
-    "FI_RAW_CACHE_DIR", str(DATA_DIR / "raw_cache")
-))
-_EXPORT_TMP_DIR = Path(os.environ.get(
-    "FI_EXPORT_TMP_DIR", str(DATA_DIR / "exports" / "_tmp")
-))
+_RAW_CACHE_DIR = Path(
+    os.environ.get("FI_RAW_CACHE_DIR") or str(DATA_DIR / "raw_cache")  # "" must not mean cwd
+)
+_EXPORT_TMP_DIR = Path(
+    os.environ.get("FI_EXPORT_TMP_DIR") or str(DATA_DIR / "exports" / "_tmp")  # "" must not mean cwd
+)
 _PROCESS_SCRATCH_PREFIX = "ledger-agent-raw-"
 
 _log = logging.getLogger("fi.cleanup")
@@ -135,8 +135,8 @@ def _run_hooks() -> int:
 
 def _purge_directory(d: Path, *, keep_dir: bool = True) -> int:
     """Delete everything under ``d``. Returns count of entries removed."""
-    if not d.exists():
-        return 0
+    if d.is_symlink() or not d.exists():
+        return 0  # never purge the target of a link
     removed = 0
     for entry in d.iterdir():
         try:
@@ -173,7 +173,7 @@ def _purge_process_scratch() -> int:
     for entry in tmp.glob(f"{_PROCESS_SCRATCH_PREFIX}*"):
         try:
             # Skip entries not owned by us — avoids confused-deputy errors.
-            st = entry.stat()
+            st = entry.lstat()  # judge a symlink itself, never its target
             if my_uid is not None and st.st_uid != my_uid:
                 # SMELL-C4 fix: emit audit event so operators can detect
                 # pre-created trap directories on shared hosts.
@@ -184,7 +184,7 @@ def _purge_process_scratch() -> int:
                 except Exception:
                     pass
                 continue
-            if entry.is_dir():
+            if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry, ignore_errors=True)
             else:
                 entry.unlink(missing_ok=True)
@@ -228,7 +228,7 @@ def _do_cleanup(event_name: str, *, run_hooks: bool, label: str | None = None) -
     acquired = _write_lock.acquire(blocking=True, timeout=2.0)
     if not acquired:
         if audit:
-            kwargs: dict = {"event": event_name}
+            kwargs: dict = {"cleanup_event": event_name}  # "event" is audit()'s own
             if label is not None:
                 kwargs["label"] = label
             audit("cleanup.skipped_busy", **kwargs)

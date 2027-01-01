@@ -94,12 +94,14 @@ jobs:
           VER="${{ env.VERSION }}"
           DIST_DIR="dist-core"
           mkdir -p "$DIST_DIR"
-          # Zip: source tree for ledger_agent/core + packaging/core files
-          zip -r "$DIST_DIR/ledger-agent-core-v${VER}.zip" \
-            ledger_agent/core/ packaging/core/ \
-            LICENSE requirements.txt requirements.lock \
-            --exclude "**/__pycache__/*" "**/*.pyc"
+          # X-23: tracked files only. Entry times come from the commit (= SOURCE_DATE_EPOCH).
+          TZ=UTC git archive --format=zip -o "$DIST_DIR/ledger-agent-core-v${VER}.zip" HEAD -- \
+            ledger_agent/core packaging/core \
+            LICENSE requirements.txt requirements.lock
           echo "Core artifact: $(ls -lh $DIST_DIR)"
+
+      - name: Check artifact contents
+        run: python scripts/check_artifact_contents.py dist-core/*.zip
 
       - name: Checksum
         run: .github/scripts/sha256sums.sh dist-core
@@ -140,18 +142,15 @@ jobs:
           DIST_DIR="dist-cli"
           TAR_NAME="ledger-agent-cli-v${VER}.tar.gz"
           mkdir -p "$DIST_DIR"
-          # Exclude venv, __pycache__, .git, data, tests
-          tar -czf "$DIST_DIR/$TAR_NAME" \
-            --exclude=".venv" \
-            --exclude="__pycache__" \
-            --exclude="*.pyc" \
-            --exclude=".git" \
-            --exclude="data/db/*.db" \
-            --exclude="tests" \
-            --exclude="webapp" \
-            --exclude="dist-*" \
-            .
+          # X-23: tracked files only, so nothing local (private/, .env, data/) can be packed.
+          # Entry times come from the commit (= SOURCE_DATE_EPOCH); gzip -n drops its own.
+          set -o pipefail
+          git archive --format=tar HEAD -- . ':(exclude)tests' ':(exclude)webapp' \
+            | gzip -n > "$DIST_DIR/$TAR_NAME"
           echo "CLI artifact: $(ls -lh $DIST_DIR)"
+
+      - name: Check artifact contents
+        run: python scripts/check_artifact_contents.py dist-cli/*.tar.gz
 
       - name: Checksum
         run: .github/scripts/sha256sums.sh dist-cli
@@ -193,16 +192,19 @@ jobs:
           VER="${{ env.VERSION }}"
           DIST_DIR="dist-mcp"
           mkdir -p "$DIST_DIR"
-          zip -r "$DIST_DIR/ledger-agent-mcp-v${VER}.zip" \
-            ledger_agent/mcp/ \
+          # X-23: tracked files only. Entry times come from the commit (= SOURCE_DATE_EPOCH).
+          TZ=UTC git archive --format=zip -o "$DIST_DIR/ledger-agent-mcp-v${VER}.zip" HEAD -- \
+            ledger_agent/mcp \
             ledger_agent/__init__.py \
-            ledger_agent/core/ \
-            ledger_agent/bridge/ \
-            packaging/mcp/ \
+            ledger_agent/core \
+            ledger_agent/bridge \
+            packaging/mcp \
             requirements.txt requirements.lock \
-            LICENSE \
-            --exclude "**/__pycache__/*" "**/*.pyc"
+            LICENSE
           echo "MCP artifact: $(ls -lh $DIST_DIR)"
+
+      - name: Check artifact contents
+        run: python scripts/check_artifact_contents.py dist-mcp/*.zip
 
       - name: Checksum
         run: .github/scripts/sha256sums.sh dist-mcp

@@ -17,6 +17,7 @@ Non-interactive (CI/script):
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -80,6 +81,8 @@ def parse_window_arg(raw: str) -> list[str]:
         if m > 12:
             m = 1
             y += 1
+    if not months:
+        raise ValueError(f"Invalid --window: {raw!r}  start is after end")
     return months
 
 
@@ -532,6 +535,7 @@ def resolve_folder(
     cli_arg: str | None,
     data_dir: Path,
     statements_dir: Path,
+    interactive: bool = True,
 ) -> Path:
     """
     Resolve the statements folder with this precedence:
@@ -558,7 +562,7 @@ def resolve_folder(
     ):
         return statements_dir
 
-    if sys.stdin.isatty():
+    if interactive and sys.stdin.isatty():
         try:
             raw = input(
                 f"\nWhere are your statement PDFs?\n"
@@ -577,6 +581,7 @@ def resolve_folder(
 def _ingest_discovered(
     discovered: list[tuple[Path, dict]],
     force: bool = False,
+    interactive: bool = True,
 ) -> tuple[int, int, list[str]]:
     """
     Import every discovered PDF through the existing import pipeline.
@@ -609,7 +614,7 @@ def _ingest_discovered(
                 pdf_path=pdf_path,
                 entity=entity,
                 force=force,
-                prompt_classify_fn=prompt_classify,
+                prompt_classify_fn=prompt_classify if interactive else None,
             )
             imported += 1
         except _AlreadyImportedSkip:
@@ -659,8 +664,24 @@ def cmd_onboard(
 
     Returns:
         0  – complete (no gaps) or all gaps filled.
+        1  – bad ``window_arg``, or non-interactive without exactly one entity.
         2  – gaps remain (non-interactive / user skipped).
     """
+    # Non-interactive: stdout carries only the JSON matrix; all else goes to stderr.
+    if window_arg is not None:
+        try:
+            parse_window_arg(window_arg)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    out = sys.stdout
+    quiet = no_prompt or not sys.stdin.isatty()
+    with contextlib.redirect_stdout(sys.stderr) if quiet else contextlib.nullcontext():
+        return _run_onboard(out, folder, window_arg, no_prompt, force, show_report)
+
+
+def _run_onboard(out, folder, window_arg, no_prompt, force, show_report) -> int:
+    """Body of :func:`cmd_onboard`; ``out`` is the real stdout."""
     from ledger_agent.core.config import DATA_DIR, STATEMENTS_DIR
 
     try:
@@ -675,7 +696,10 @@ def cmd_onboard(
         print("\n=== Statement Coverage Wizard (R-45) ===\n")
 
     # ── 1. Resolve folder
-    scan_dir = resolve_folder(folder, DATA_DIR, STATEMENTS_DIR)
+    scan_dir = resolve_folder(
+        folder, DATA_DIR, STATEMENTS_DIR,
+        interactive=not no_prompt and sys.stdin.isatty(),
+    )
     if not scan_dir.is_dir():
         scan_dir.mkdir(parents=True, exist_ok=True)
         print(f"  📁 Created: {scan_dir}")
@@ -716,10 +740,18 @@ def cmd_onboard(
     is_interactive = sys.stdin.isatty() and not no_prompt
     if not is_interactive:
         cov_json = emit_coverage_json(accounts, coverage, window)
-        sys.stdout.write(json.dumps(cov_json, indent=2) + "\n")
-        sys.stdout.flush()
-        # Proceed to ingest what we have
-        _ingest_discovered(discovered, force=force)
+        out.write(json.dumps(cov_json, indent=2) + "\n")
+        out.flush()
+        # Never run the setup wizard or an entity picker here.
+        from ledger_agent.core.database import EntityRepo, init_db
+        init_db()
+        n_entities = len(EntityRepo.list_all())
+        if n_entities != 1:
+            print(f"Nothing imported: non-interactive import needs exactly one entity, "
+                  f"found {n_entities}. Run: python main.py setup", file=sys.stderr)
+            return 1
+        # Proceed to ingest what we have (unrecognised rows stay unclassified)
+        _ingest_discovered(discovered, force=force, interactive=False)
         return 0 if cov_json["complete"] else 2
 
     # ── 7. Interactive gap-filling

@@ -106,7 +106,7 @@ ledger <command> [args] [flags]
 
 Commands
   scan      [FOLDER]        Coverage wizard + batch PDF import
-  balance   [YEAR]          Year-end balance sheet (default: 2025)
+  balance   [YEAR]          Balance sheet (default: latest year with statements)
   summary   [YEAR]          High-level customer-readable summary
   form1065  [YEAR]          Form 1065 partnership return summary
   k1        [YEAR]          Schedule K-1 (--partner partner_1|partner_2)
