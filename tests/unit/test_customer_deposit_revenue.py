@@ -4,9 +4,9 @@ tests/unit/test_customer_deposit_revenue.py  –  C-11 customer deposits are rev
 * The COA keyword scan never assigns a balance-sheet (1xxx asset, 2xxx liability)
   or equity (3xxx) account: "deposit" / "balance" / "checking" no longer mean Cash.
 * Remembered or AI-suggested balance-sheet codes are not applied either.
-* Bank X4 "Customer Deposits" rows are pre-coded 4020 Service Revenue, and the
-  classifier codes a "Customer Deposit" inflow 4020 too.
-* ``generate_form_1065`` counts a parsed customer deposit as income.
+* Bank X4 "Customer Deposits" rows name no payer, so they are members' contributions
+  (3010, C-35 / D17) and never income; a row whose own wording says "Customer Deposit"
+  is service revenue (4020).
 * ``scripts/reclassify_cash_coded.py``: dry run writes nothing, ``--apply`` writes
   only the proposed rows (audited, ids / codes only), a second run changes nothing,
   and the output carries counts only.
@@ -182,17 +182,17 @@ class TestClassifier:
         ).coa_code != "3040"
 
 
-# ── 3. Bank X4 Customer Deposits section → 4020 ──────────────────────────────
+# ── 3. Bank X4 Customer Deposits section → 3010 ──────────────────────────────
 
 class TestBankX4CustomerDeposits:
-    def test_rows_are_precoded_service_revenue(self):
+    def test_rows_are_precoded_member_contributions(self):
         rows = _x4_customer_deposits(
             "Jan150000000001600.00",  # redaction: allow (synthetic)
             "Jan200000000002125.50",  # redaction: allow (synthetic)
         )
         assert len(rows) == 2
         for t in rows:
-            assert (t.coa_code, t.coa_name) == ("4020", "Service Revenue")
+            assert (t.coa_code, t.coa_name) == ("3010", "Members Capital Contributions")
             assert t.amount > 0
             assert t.is_transfer is False
             assert t.transaction_type == TransactionType.CREDIT
@@ -204,10 +204,39 @@ class TestBankX4CustomerDeposits:
         t.account_id = "acct-c11"
         TransactionRepo.bulk_insert([t], ledger_db)
         classify_batch([t])
-        assert TransactionRepo.get_by_id(t.id, ledger_db).coa_code == "4020"
+        assert TransactionRepo.get_by_id(t.id, ledger_db).coa_code == "3010"
+
+    @pytest.mark.parametrize("line, code", [
+        ("Jan150000000001600.00", "3010"),  # redaction: allow (synthetic)
+        ("Jan15 0000000001 600.00", "3010"),  # redaction: allow (synthetic)
+        ("Jan15 CUSTOMER DEPOSIT 600.00", "4020"),  # redaction: allow (synthetic)
+        ("Jan15 SYNTH CLIENT 600.00", "4020"),  # redaction: allow (synthetic)
+        ("", "4020"),
+    ])
+    def test_stored_row_is_a_contribution_only_when_the_line_names_no_payer(
+            self, coa, line, code):
+        t = _txn("Customer Deposit", "600")
+        t.raw_description = line
+        assert classify_transaction(t, coa).coa_code == code
 
 
-# ── 4. Form 1065 counts a customer deposit as income ─────────────────────────
+def test_reclassify_recodes_the_old_parser_precode_only(ledger_db, tmp_path):
+    import ledger_agent.core.api as api
+    from ledger_agent.core.database import TransactionRepo
+
+    [old] = _x4_customer_deposits("Jan150000000001600.00")  # redaction: allow (synthetic)
+    old.account_id, old.coa_code, old.coa_name = "acct-c11", "4020", "Service Revenue"
+    by_hand = _txn("SYNTH CLIENT", "500", account_id="acct-c11", coa_code="4020",
+                   coa_name="Service Revenue")
+    TransactionRepo.bulk_insert([old, by_hand], ledger_db)
+    res = api.reclassify_existing(fiscal_year=FY, apply=True, db_path=ledger_db,
+                                  backup_dir=tmp_path / "bk")
+    assert (res["changed"], res["skipped_manual"]) == (1, 1)
+    assert TransactionRepo.get_by_id(old.id, ledger_db).coa_code == "3010"
+    assert TransactionRepo.get_by_id(by_hand.id, ledger_db).coa_code == "4020"
+
+
+# ── 4. Form 1065: a contribution is not income ───────────────────────────────
 
 @pytest.fixture
 def ledger_db(tmp_path, monkeypatch):
@@ -232,7 +261,7 @@ def ledger_db(tmp_path, monkeypatch):
     return db_file
 
 
-def test_form_1065_counts_parsed_customer_deposit_as_income(ledger_db):
+def test_form_1065_does_not_tax_a_contribution_but_counts_revenue(ledger_db):
     import ledger_agent.core.api as api
     from ledger_agent.core.database import TransactionRepo
 
@@ -241,8 +270,13 @@ def test_form_1065_counts_parsed_customer_deposit_as_income(ledger_db):
     TransactionRepo.bulk_insert([t], ledger_db)
 
     f = api.generate_form_1065(FY, allow_partial=True)
-    assert f.total_income == Decimal("600")
-    assert f.ordinary_business_income == Decimal("600")
+    assert f.total_income == Decimal("0")
+
+    named = _txn("Customer Deposit", "500", account_id="acct-c11",
+                 coa_code="4020", coa_name="Service Revenue")
+    TransactionRepo.bulk_insert([named], ledger_db)
+    f = api.generate_form_1065(FY, allow_partial=True)
+    assert f.total_income == f.ordinary_business_income == Decimal("500")
 
 
 def test_form_1065_ignores_the_same_row_when_cash_coded(ledger_db):

@@ -56,7 +56,7 @@ _lock = threading.Lock()
 _run_id: str | None = None
 _log_path: Path | None = None
 _initialised = False
-_ended_run_id: str | None = None  # run that already has its session.end marker
+_ended_runs: set[str | None] = set()  # runs that already have their session.end marker
 
 _log = logging.getLogger("fi.audit")
 
@@ -282,8 +282,7 @@ def shutdown_audit() -> None:
     Emit a clean shutdown marker and flush. Called from atexit / DisposableBean.
     Idempotent.
     """
-    global _ended_run_id
-    if _DISABLED or not _initialised or _ended_run_id == _run_id:
+    if _DISABLED or not _initialised or _run_id in _ended_runs:
         return
-    _ended_run_id = _run_id
+    _ended_runs.add(_run_id)
     audit("audit.session.end")

@@ -43,6 +43,7 @@ def pytest_configure(config):
     os.environ.setdefault("FI_AI_BACKEND", "local")
     os.environ.setdefault("FI_LOG_LEVEL", "WARNING")
     os.environ.setdefault("FI_AUDIT_DISABLED", "1")
+    os.environ["FI_NAME_STORE"] = "off"  # never read the developer's password store
 
 
 # ── Env var setup ─────────────────────────────────────────────────────────────

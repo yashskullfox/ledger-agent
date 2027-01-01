@@ -74,4 +74,4 @@ def test_not_a_provider_tax_debit(memory, description, amount):
 
 
 def test_version_stamp():
-    assert cl.CLASSIFIER_VERSION == "1.4"
+    assert cl.CLASSIFIER_VERSION == "1.5"

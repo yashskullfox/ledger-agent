@@ -321,9 +321,10 @@ def test_gap_lines_list_and_limit(db):
     _account(ent.id, "PARTNER_2 sav", AccountType.SAVINGS, "2222", "bank_x_savings",
              [1, 4, 6])
     lines = gc._gap_lines(api, 2025)
+    missing = ("FY2025 missing statements: account_type=savings parser=bank_x_savings "
+               "periods=2025-02,2025-03,2025-05")
     assert lines == [
-        "FY2025 missing statements: account_type=savings parser=bank_x_savings "
-        "periods=2025-02,2025-03,2025-05",
+        missing,
         "FY2025 tax: through_limited_by=savings 2025-02",
     ]
     text = "\n".join(lines)
@@ -334,7 +335,11 @@ def test_gap_lines_none_when_complete(db):
     from ledger_agent.core import api
     ent = _entity()
     _account(ent.id, "chk", AccountType.CHECKING, "1111", "bank_x_checking", range(1, 4))
-    assert gc._gap_lines(api, 2025) == ["FY2025 missing statements: none"]
+    assert gc._gap_lines(api, 2025) == ["FY2025 missing statements: none",
+                                        "FY2025 not imported yet: from 2025-04"]
+    _account(ent.id, "sav", AccountType.SAVINGS, "2222", "bank_x_savings", range(1, 13))
+    _account(ent.id, "chk", AccountType.CHECKING, "1111", "bank_x_checking", range(4, 13))
+    assert gc._not_imported_yet(api, 2025) == []
 
 
 def test_gap_lines_january_missing_and_unsafe_values(db):

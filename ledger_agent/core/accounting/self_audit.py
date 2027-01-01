@@ -71,7 +71,7 @@ _RANK = {"not_applicable": 0, "pass": 0, "warn": 1, "fail": 2}
 
 def check_statement_tieout(conn, entity_id: str, fiscal_year: int) -> CheckResult:
     breaks, checked, skipped = [], 0, 0
-    for aid, typ, per, beg, end in _snapshots(conn, entity_id, fiscal_year):
+    for aid, typ, per, beg, end, _start in _snapshots(conn, entity_id, fiscal_year):
         b, e = _dec(beg), _dec(end)
         if typ not in TIEOUT_TYPES or b is None or e is None:
             skipped += 1

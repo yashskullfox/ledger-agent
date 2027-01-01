@@ -48,7 +48,7 @@ UNCLASSIFIED_CODE = "9999"
 _TAX_TAGS = frozenset({PTET_TAG, AMBIGUOUS_TAX_TAG})
 UNCLASSIFIED_NAME = "Unclassified – Review Required"
 
-CLASSIFIER_VERSION = "1.4"
+CLASSIFIER_VERSION = "1.5"
 
 # C-03: a bank row whose wording names a money-movement rail (ZELLE / WIRE /
 # TRANSFER) but carries no own-account cue.  The parser emits it with
@@ -103,9 +103,21 @@ _CAPITAL_CONTRIBUTION_RE = re.compile(
 )
 
 
-# C-11: a "Customer Deposit" inflow (the description Bank X4 gives its Customer
-# Deposits section) is service revenue.  The parser pre-codes new rows; this rule
-# makes the classifier agree, so stored rows can be re-coded by re-running it.
+# C-35 / D17: "Customer Deposit" taken from a statement's section heading, where the bank's
+# customer is the account holder.  The statement line itself holds only a date, a reference
+# and the amount, so no payer is known: a members' contribution.  The parser pre-codes new
+# rows; this rule makes the classifier agree, so stored rows can be re-coded.
+_HOLDER_DEPOSIT_RE = re.compile(r"\s*CUSTOMER\s*DEPOSITS?\s*")
+_NO_PAYER_LINE_RE = re.compile(r"\s*[A-Z]{3,9}\.?\s*\d[\d\s$.,]*")
+
+
+def is_holder_deposit(txn: Transaction) -> bool:
+    return (txn.amount > 0
+            and bool(_HOLDER_DEPOSIT_RE.fullmatch(txn.description.upper()))
+            and bool(_NO_PAYER_LINE_RE.fullmatch((txn.raw_description or "").upper())))
+
+
+# C-11: a row whose own wording says "customer deposit" is a customer's payment: revenue.
 _CUSTOMER_DEPOSIT_RE = re.compile(r"(?<![^\W\d_])CUSTOMER\s*DEPOSITS?(?![^\W\d_])")
 
 # C-11: an outflow is an owner draw / distribution (3040) by wording only with an
@@ -329,6 +341,10 @@ def classify_transaction(
     # C-03: capital contribution only with an owner / capital cue (was: any bare
     # "DEPOSIT", which booked ordinary customer deposits as capital).
     if amt > 0 and _CAPITAL_CONTRIBUTION_RE.search(desc_up):
+        txn.coa_code, txn.coa_name = "3010", "Members Capital Contributions"
+        return txn
+
+    if is_holder_deposit(txn):
         txn.coa_code, txn.coa_name = "3010", "Members Capital Contributions"
         return txn
 

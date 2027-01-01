@@ -115,10 +115,13 @@ def test_hooks_register_once_and_failures_do_not_stop_the_rest(dirs, events):
 
 def test_run_cycle_cleans_up_and_reraises(dirs, events):
     raw = dirs[0]
-    with pytest.raises(KeyError):
+
+    def job():
         with cleanup.run_cycle("job"):
-            (cleanup.raw_cache_dir() / "f").write_text("x")
+            (cleanup.raw_cache_dir() / "f").write_text("x", encoding="utf-8")
             raise KeyError("boom")
+
+    pytest.raises(KeyError, job)
     assert not list(raw.iterdir())
     assert [e for e, _ in events] == [
         "cycle.start", "cycle.error", "cleanup.cycle", "cycle.end"]
@@ -140,9 +143,11 @@ def test_busy_writer_skips_the_purge(dirs, events, monkeypatch):
 
 
 def test_write_lock_is_released_after_an_error():
-    with pytest.raises(ValueError):
+    def job():
         with cleanup.hold_write_lock():
             raise ValueError("x")
+
+    pytest.raises(ValueError, job)
     assert not cleanup._write_lock.locked()
 
 

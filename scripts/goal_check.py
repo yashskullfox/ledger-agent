@@ -208,6 +208,17 @@ def _balance_line(api, fy: int) -> str:
         return f"FY{fy} balance sheet: unavailable ({type(exc).__name__})"
 
 
+def _not_imported_yet(api, fy: int) -> list[int]:
+    """Months after the latest statement of any account (December, early in January)."""
+    try:
+        with _silenced():
+            from ledger_agent.core.accounting.period_coverage import compute_period_coverage
+            covered = compute_period_coverage(api._entity_and_periods(fy)[0].id, fy).covered
+        return list(range(max(max(ms) for ms in covered.values()) + 1, 13))
+    except Exception:  # noqa: BLE001 - unknown: the caller keeps the calendar rule
+        return []
+
+
 def _tax_line(api, fy: int, today: dt.date | None = None) -> str:
     try:
         with _silenced():
@@ -216,7 +227,8 @@ def _tax_line(api, fy: int, today: dt.date | None = None) -> str:
         through = _safe(_PERIOD_OK, getattr(est, "through_period", None) or f"{fy}-12")
         complete = not getattr(est, "missing_statements", None)
         year_over = fy < (today or dt.date.today()).year
-        matches = (not full) == (not complete or not year_over)
+        matches = (not full) == (not complete or not year_over
+                                 or bool(_not_imported_yet(api, fy)))
         return (f"FY{fy} tax: basis={'full_year' if full else 'qtd'} through={through} "
                 f"coverage_complete={complete} basis_matches_coverage={matches}")
     except Exception as exc:  # noqa: BLE001
@@ -254,7 +266,9 @@ def _gap_lines(api, fy: int) -> list[str]:
          sorted(months))
         for acct, months in cov.missing.items() if months)
     if not gaps:
-        return [f"FY{fy} missing statements: none"]
+        later = _not_imported_yet(api, fy)
+        return [f"FY{fy} missing statements: none"] + (
+            [f"FY{fy} not imported yet: from {fy}-{later[0]:02d}"] if later else [])
     out = [f"FY{fy} missing statements: account_type={kind} parser={parser} "
            f"periods={','.join(f'{fy}-{m:02d}' for m in months)}"
            for kind, parser, months in gaps]
@@ -872,10 +886,11 @@ def main(argv: list[str]) -> int:
         print(_coding_line(fy))
     with _silenced():
         unavailable = privacy.protected_names_unavailable()
+        kinds = [kind for kind, _name in privacy.get_protected_names()]
     print("goal7 names configured: "
-          f"entity={bool(cfg.PRIVACY_ENTITY_NAME or os.environ.get('FI_PRIVACY_ENTITY_NAME'))} "
-          f"partner_1={bool(os.environ.get('FI_PARTNER_1_NAME'))} "
-          f"partner_2={bool(os.environ.get('FI_PARTNER_2_NAME'))}")
+          f"entity={kinds.count('entity') >= 1} "
+          f"partner_1={kinds.count('person') >= 1} "
+          f"partner_2={kinds.count('person') >= 2}")
     print(f"goal7 protected-name list unreadable (fails closed): {unavailable}")
     print(f"goal7 egress mode: {cfg.AI_EGRESS_MODE}")
     return 0

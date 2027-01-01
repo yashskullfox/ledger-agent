@@ -23,7 +23,7 @@ PARTNER = "Thaddeus Wrenfield"  # synthetic
 def _arm(mod, monkeypatch, directory):
     for name, value in (("_DISABLED", False), ("_AUDIT_DIR", directory),
                         ("_initialised", False), ("_run_id", None),
-                        ("_log_path", None), ("_ended_run_id", None)):
+                        ("_log_path", None), ("_ended_runs", set())):
         monkeypatch.setattr(mod, name, value)
 
 

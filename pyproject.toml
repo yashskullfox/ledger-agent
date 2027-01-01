@@ -55,6 +55,9 @@ ai = [
 dotenv = [
     "python-dotenv>=1.2.3",
 ]
+keychain = [
+    "keyring>=25.0.0",
+]
 http = [
     "uvicorn>=0.30.0",
 ]

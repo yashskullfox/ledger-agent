@@ -151,6 +151,8 @@ class AccountSnapshot:
     total_debits: Decimal | None = None
     total_credits: Decimal | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # C-36: first month ("YYYY-MM") of a statement covering several; None = one month.
+    period_start: str | None = None
 
 
 @dataclass
@@ -166,6 +168,13 @@ class ParsedStatement:
     snapshot: AccountSnapshot | None = None
     raw_text: str = ""
     source_file: str = ""
+
+    def __post_init__(self) -> None:
+        # C-36: here, so that it holds for every parser.
+        if self.snapshot is not None and self.raw_text and self.statement_period:
+            from ledger_agent.core.statement_period import first_month
+            start = first_month(self.raw_text, self.statement_period)
+            self.snapshot.period_start = start if start != self.statement_period else None
 
 
 @dataclass

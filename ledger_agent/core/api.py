@@ -303,6 +303,7 @@ def import_statements(
 
             # Idempotency: skip if (account, period) already imported
             if ImportRegistry.already_imported(acct.id, stmt.statement_period):
+                SnapshotRepo.refresh_period_start(acct.id, stmt.snapshot)
                 report.skipped += 1
                 continue
 
@@ -1004,6 +1005,11 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
             txn_counts = {r[0]: r[1] for r in txn_rows}
 
     not_open_yet = _accounts_opened_after(acct_ids, last_period)
+    with get_conn() as conn:  # C-36: months inside a statement that ends later
+        combined = dict(conn.execute(
+            "SELECT account_id, statement_period FROM account_snapshots"
+            " WHERE period_start <= ? AND statement_period > ?",
+            (last_period, last_period)).fetchall())
     for s in skipped:
         acct_id = s.get("account_id")
         if not acct_id:
@@ -1019,6 +1025,9 @@ def generate_balance_sheet(fiscal_year: int, period: str | None = None):
         if acct_id in not_open_yet:
             s["reason"] = f"account opened after {last_period}"
             continue
+        if acct_id in combined:
+            s["reason"] = (f"no balance for {last_period}: one statement covers it together "
+                           f"with {combined[acct_id]}; use that month-end")
         real_gaps.append(s)
 
     # Update the coverage manifest so downstream consumers see the refined
@@ -2158,6 +2167,7 @@ def _reclassify_in_place(
     from ledger_agent.core.intelligence.classifier import (
         TRANSFER_CANDIDATE_TAG,
         classify_batch,
+        is_holder_deposit,
     )
     from ledger_agent.core.intelligence.reconciler import reconcile
     from ledger_agent.core.models import TransactionType
@@ -2199,7 +2209,9 @@ def _reclassify_in_place(
     skipped_manual = kept_confirmed = 0
     to_classify = []
     for txn, _ent, version in selected:
-        if txn.coa_code and not version and not include_unversioned:
+        # C-35 / D17: the parser used to pre-code these rows 4020; that is not a person's choice.
+        old_precode = txn.coa_code == "4020" and is_holder_deposit(txn)
+        if txn.coa_code and not version and not include_unversioned and not old_precode:
             skipped_manual += 1  # no classifier stamp: set by a person or the parser
             continue
         if txn.is_transfer and txn.id in confirmed:

@@ -891,21 +891,47 @@ _GENERIC_WORDS: frozenset[str] = frozenset(w.casefold() for w in (
     "ALQUILER", "IMPUESTO", "IMPUESTOS", "COMISIÓN", "COMISION", "SEGURO", "TARJETA",
     "COMPRA", "DEPÓSITO", "DEPOSITO", "RETIRO", "CAJERO", "INTERESES", "CUOTA",
     "SUSCRIPCIÓN", "SUSCRIPCION", "MENSUAL", "DOMICILIACIÓN", "ADEUDO", "ABONO",
-    "CARGO", "PARA", "POR", "CON", "EN",
+    "CARGO", "PARA", "POR", "CON", "EN", "BANCARIA", "BANCARIO", "OFICINA",
+    "EMPLEADO", "EMPLEADOS",
     # French
     "PAIEMENT", "VIREMENT", "PRÉLÈVEMENT", "PRELEVEMENT", "FACTURE", "COMPTE",
     "LOYER", "SALAIRE", "IMPÔT", "IMPÔTS", "IMPOTS", "FRAIS", "ASSURANCE", "CARTE",
     "ACHAT", "RETRAIT", "DÉPÔT", "COTISATION", "ABONNEMENT", "MENSUEL", "INTÉRÊTS",
+    "BANCAIRE", "BANCAIRES", "BUREAU", "EMPLOYE", "EMPLOYES", "EMPLOYÉ", "EMPLOYÉS",
     "REMBOURSEMENT", "CHÈQUE", "POUR", "AVEC", "SUR", "PAR", "ET", "À", "AU", "AUX",
     # Portuguese
     "PAGAMENTO", "TRANSFERÊNCIA", "BOLETO", "FATURA", "CONTA", "ALUGUEL", "SALÁRIO",
     "SALARIO", "IMPOSTO", "TAXA", "TARIFA", "CARTÃO", "CARTAO", "SAQUE", "JUROS",
+    "BANCÁRIA", "BANCÁRIO", "ESCRITÓRIO", "ESCRITORIO", "MENSAL",
     "ASSINATURA", "MENSALIDADE", "PIX", "TED", "COM", "EM",
     # Russian
-    "ПЕРЕВОД", "ОПЛАТА", "ПЛАТЕЖ", "ПЛАТЁЖ", "СЧЕТ", "СЧЁТ", "КАРТА", "БАНК",
+    "ПЕРЕВОД", "ОПЛАТА", "ПЛАТЕЖ", "ПЛАТЁЖ", "СЧЕТ", "СЧЁТ", "КАРТА", "БАНК", "БАНКА",
     "КОМИССИЯ", "ЗАРПЛАТА", "НАЛОГ", "АРЕНДА", "ПОКУПКА", "СНЯТИЕ", "ВЗНОС", "ПЛАТА",
     "ДЛЯ", "ОТ", "ЗА", "НА", "В", "К", "И", "С", "ПО",
 ))
+
+# M-08: German joins such words ("KONTOFÜHRUNGSGEBÜHR", "GEHALTSZAHLUNG").  A word built
+# only from these parts is vocabulary, not a name.
+_COMPOUND_PARTS = frozenset(w.casefold() for w in (
+    "ZAHLUNG", "ÜBERWEISUNG", "GUTSCHRIFT", "DAUERAUFTRAG", "MIETE", "MIET", "GEHALT", "LOHN",
+    "STEUER", "GEBÜHR", "GEBÜHREN", "ENTGELT", "ZINSEN", "VERSICHERUNG", "BÜRO", "RECHNUNG",
+    "KONTO", "FÜHRUNG", "KARTE", "KARTEN", "BEITRAG", "BANK", "MONAT", "JAHR", "UMSATZ",
+    "GEWERBE", "EINKOMMEN", "KREDIT", "BEDARF", "MATERIAL", "SOZIAL", "AUSLAND",
+))
+
+
+def _is_vocabulary_compound(folded: str) -> bool:
+    """Two or more compound parts, joined directly or by a linking s / es / n / en."""
+    def rest_ok(rest: str, parts: int) -> bool:
+        if not rest:
+            return parts >= 2
+        return any(
+            rest.startswith(p) and any(
+                rest_ok(rest[len(p) + len(link):], parts + 1)
+                for link in ("", "s", "es", "n", "en") if rest[len(p):].startswith(link))
+            for p in _COMPOUND_PARTS)
+    return len(folded) <= 40 and rest_ok(folded, 0)
+
 
 # ── Context words ─────────────────────────────────────────────────────────────
 # Strong context — one name word is enough:
@@ -1189,7 +1215,7 @@ def _classify_words(words: list[str]) -> list[str]:
         up = f.upper()
         if f in _NAME_PARTICLES:
             classes[k] = "particle"
-        elif f in single:
+        elif f in single or _is_vocabulary_compound(f):
             classes[k] = "exempt"
         elif len(f) == 1 or up in _COMPANY_SUFFIXES or up in _NAME_STOPWORDS:
             classes[k] = "neutral"
@@ -1556,6 +1582,7 @@ def _detect_entity_name(text: str, entity_name: str) -> list[tuple[str, str]]:
 #   • every name in the DB ``entities`` table (read-only; the DB is never created)
 #   • FI_PRIVACY_ENTITY_NAME (config + env) and an explicit redact(entity_name=)
 #   • FI_PARTNER_<n>_NAME (env; api._build_partners uses n = 1, 2)
+#   • the system password store (name_store.py, written by ``ledger names set``)
 # Matching is case-insensitive and whitespace-collapsed on the full name, plus
 # every individual name token of 4+ letters that is not a generic business word
 # (_NAME_STOPWORDS) or a pseudonym placeholder (anything containing "_" or a
@@ -1706,8 +1733,9 @@ def _is_missing_entities_table(exc: BaseException) -> bool:
 
 def protected_names_unavailable() -> bool:
     """True if the DB exists but its entity-name list could not be read (P-17)."""
+    from ledger_agent.core import name_store
     _load_db_entity_names()
-    return _DbNames.unavailable
+    return _DbNames.unavailable or name_store.unavailable()
 
 
 def _require_protected_names() -> None:
@@ -1735,13 +1763,16 @@ def require_configured_names() -> None:
     """Fail closed: a name nobody told the firewall about cannot be masked."""
     if not protected_names_configured():
         raise ProtectedNamesNotConfiguredError(
-            "Remote AI is blocked: set FI_PRIVACY_ENTITY_NAME, FI_PARTNER_1_NAME and "
-            "FI_PARTNER_2_NAME so these names can be masked. Local classification is used."
+            "Remote AI is blocked until the company and partner names can be masked: run "
+            "`ledger names set` (password store) or set FI_PRIVACY_ENTITY_NAME, "
+            "FI_PARTNER_1_NAME and FI_PARTNER_2_NAME. Local classification is used."
         )
 
 
 def refresh_protected_names() -> None:
     """Drop cached protected names (call after entity changes or in tests)."""
+    from ledger_agent.core import name_store
+    name_store.refresh()
     _DbNames.key, _DbNames.names, _DbNames.unavailable = None, (), False
     _compile_protected.cache_clear()
 
@@ -1777,8 +1808,12 @@ def get_protected_names(entity_name: str = "") -> list[tuple[str, str]]:
     """
     seen: set[str] = set()
     out: list[tuple[str, str]] = []
-    entities = [*_env_entity_names(entity_name), *_load_db_entity_names()]
-    for kind, names in (("entity", entities), ("person", _env_partner_names())):
+    from ledger_agent.core import name_store
+    stored = [(kind, _canonical_name(n)) for kind, n in name_store.load()]
+    entities = [*_env_entity_names(entity_name), *_load_db_entity_names(),
+                *(n for kind, n in stored if kind == "entity")]
+    persons = [*_env_partner_names(), *(n for kind, n in stored if kind == "person")]
+    for kind, names in (("entity", entities), ("person", persons)):
         for n in names:
             folded = n.casefold()
             if folded in seen or not _full_name_is_meaningful(n):

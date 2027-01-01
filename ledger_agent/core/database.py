@@ -36,7 +36,7 @@ from ledger_agent.core.models import (
 # v5: transactions.classifier_version, transactions.confidence (ARCH-27)
 # v6: transactions.classification_lock_at
 # v7: pte_payments table (W31 / T7 entity-level external PTE payments)
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def _decimal(v) -> Decimal:
@@ -238,6 +238,7 @@ _DDL = """
            total_withdrawals TEXT,
            total_debits TEXT,
            total_credits TEXT,
+           period_start TEXT,
            created_at TEXT NOT NULL,
            UNIQUE
        (
@@ -410,6 +411,11 @@ def init_db(db_path: Path | None = None) -> None:
                 " VALUES(?,?,?,?,?,?)",
                 _COA_5045,
             )
+        if current < 10:
+            # v10 (C-36): first month of a statement that covers several; NULL = one month.
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(account_snapshots)")}
+            if "period_start" not in cols:
+                conn.execute("ALTER TABLE account_snapshots ADD COLUMN period_start TEXT")
         if current < SCHEMA_VERSION:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key,value) VALUES('version',?)",
@@ -934,8 +940,8 @@ class SnapshotRepo:
                 "INSERT OR REPLACE INTO account_snapshots"
                 "(id,account_id,statement_period,ending_balance,gross_asset_value,"
                 "margin_balance,realised_gain_loss,beginning_balance,total_deposits,"
-                "total_withdrawals,total_debits,total_credits,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "total_withdrawals,total_debits,total_credits,created_at,period_start)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (s.id, s.account_id, s.statement_period, str(s.ending_balance),
                  str(s.gross_asset_value) if s.gross_asset_value is not None else None,
                  str(s.margin_balance) if s.margin_balance is not None else None,
@@ -945,8 +951,21 @@ class SnapshotRepo:
                  str(s.total_withdrawals) if s.total_withdrawals is not None else None,
                  str(s.total_debits) if s.total_debits is not None else None,
                  str(s.total_credits) if s.total_credits is not None else None,
-                 s.created_at.isoformat()),
+                 s.created_at.isoformat(), s.period_start),
             )
+
+    @staticmethod
+    def refresh_period_start(account_id: str, s: AccountSnapshot | None,
+                             db_path: Path | None = None) -> bool:
+        """C-36: an imported statement seen again updates only which months it covers."""
+        if s is None:
+            return False
+        with get_conn(db_path) as conn:
+            return conn.execute(
+                "UPDATE account_snapshots SET period_start=? WHERE account_id=?"
+                " AND statement_period=? AND period_start IS NOT ?",
+                (s.period_start, account_id, s.statement_period, s.period_start),
+            ).rowcount > 0
 
     @staticmethod
     def get(account_id: str, period: str,
@@ -990,6 +1009,7 @@ class SnapshotRepo:
             total_debits=_d("total_debits"),
             total_credits=_d("total_credits"),
             created_at=datetime.fromisoformat(row["created_at"]),
+            period_start=row["period_start"],
         )
 
 

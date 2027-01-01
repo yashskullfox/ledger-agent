@@ -45,9 +45,10 @@ except ImportError:
 # is found in another account of the entity.
 _OWN_ACCOUNT_CUES = ("CREDIT CARD", "INTERNET BANKING PAYMENT")
 
-# C-11: rows of the "Customer Deposits" section are revenue (COA 4020).
-CUSTOMER_DEPOSIT_CODE = "4020"
-CUSTOMER_DEPOSIT_NAME = "Service Revenue"
+# C-35 / D17: in this section heading "customer" is the bank's customer, i.e. the account
+# holder.  The rows name no payer, so they are the members' own money coming in (3010).
+CUSTOMER_DEPOSIT_CODE = "3010"
+CUSTOMER_DEPOSIT_NAME = "Members Capital Contributions"
 
 _MONTH_MAP: dict[str, int] = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -266,9 +267,9 @@ class BankX4CheckingParser(BaseStatementParser):
         BANK_X4 Business Checking statements use this section for direct ACH deposits.
         The line format is: MmmDD<10-digit-ref><amount> (no $ sign, no description).
 
-        C-11: these are inflows from customers, so they are pre-coded 4020 Service
-        Revenue (deterministic; the classifier skips pre-coded rows).  They used to
-        reach the COA keyword scan, where "deposit" booked them as Cash (1000).
+        C-35 / D17: pre-coded as members' capital contributions (deterministic; the
+        classifier skips pre-coded rows).  A deposit that names its payer is not in
+        this form and goes through the normal rules.
         """
         section = _slice_section(lines, r"^Customer Deposits\s*$",
                                  r"^Total Customer Deposits")

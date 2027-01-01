@@ -371,7 +371,7 @@ class TestOpenAICompatibleBackend:
         sent = json.dumps(backend._client.calls[0], default=str)
         assert ACCOUNT_DIGITS not in sent
         assert audit_spy, "audit_egress was not called"
-        assert backend._client.calls[0]["max_tokens"] == 256
+        assert backend._client.calls[0]["max_tokens"] == 4096
 
     def test_client_exception_falls_back_to_local(self, monkeypatch, fake_sdks):
         backend = _compat_backend(monkeypatch)
@@ -403,7 +403,7 @@ class TestOpenAIBackend:
         backend = self._backend(monkeypatch)
         backend.classify_transaction(SENSITIVE_DESC, -3.0)
         call = backend._client.calls[0]
-        assert call["max_completion_tokens"] == 256
+        assert call["max_completion_tokens"] == 4096
         assert ACCOUNT_DIGITS not in json.dumps(call, default=str)
         assert audit_spy
 
@@ -420,7 +420,7 @@ class TestOpenAIBackend:
 
         backend._client.chat.completions.create = _create
         assert backend.classify_transaction("VENDOR", -3.0)["coa_code"] == "5010"
-        assert calls[-1]["max_tokens"] == 256
+        assert calls[-1]["max_tokens"] == 4096
 
 
 # ── Multilingual ──────────────────────────────────────────────────────────────
@@ -510,7 +510,7 @@ class TestOpenAIInitChain:
         assert backend._client.init_kwargs == {
             "api_key": "not-needed",
             "base_url": _cfg.OLLAMA_DEFAULT_BASE_URL,
-            "timeout": 60.0,
+            "timeout": 180.0,
         }
         assert backend._model == _cfg.OPENAI_MODEL
         assert backend._scope == "openai_compatible"

@@ -58,6 +58,9 @@ class OpenAIBackend(RemoteAIBackend):
     _default_confidence = 0.85
     # Newer OpenAI models reject max_tokens; older SDKs lack max_completion_tokens.
     _token_param = "max_completion_tokens"
+    # M-08: reasoning models spend output tokens on thinking before they answer; a low cap
+    # cut them off and every row fell back to local.  Only a ceiling: short answers stay short.
+    _max_output_tokens = 4096
 
     def __init__(self) -> None:
         # The SDK import comes first so a missing package fails before config is read.
@@ -111,7 +114,7 @@ class OpenAIBackend(RemoteAIBackend):
             "model": self._model,
             "messages": messages,
             "temperature": 0.1,
-            self._token_param: 256,
+            self._token_param: self._max_output_tokens,
         }
         try:
             resp = self._client.chat.completions.create(**params)
@@ -162,7 +165,7 @@ class OpenAICompatibleBackend(OpenAIBackend):
             "api_key": openai_compatible_api_key() or NO_KEY_PLACEHOLDER,
             "base_url": OPENAI_BASE_URL or self._default_base_url or OLLAMA_DEFAULT_BASE_URL,
             "model": OPENAI_MODEL,
-            "timeout": 60.0,
+            "timeout": 180.0,  # a model on this computer may have to load first
         }
 
     @property

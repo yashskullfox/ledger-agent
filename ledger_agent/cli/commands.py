@@ -168,6 +168,7 @@ def cmd_import(pdf_path: str | None = None) -> None:
         print_success(f"New account registered: {acct}")
 
     if ImportRegistry.already_imported(acct.id, stmt.statement_period):
+        SnapshotRepo.refresh_period_start(acct.id, stmt.snapshot)
         print_warning(
             f"Statement for {stmt.statement_period} already imported for this account."
         )

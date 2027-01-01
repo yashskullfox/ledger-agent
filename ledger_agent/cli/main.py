@@ -429,6 +429,63 @@ def cmd_reconcile(args: list[str]) -> int:
         return 1
 
 
+def _ask_hidden_twice(label: str, optional: bool = False) -> str:
+    """A name typed twice without echo: a typo would leave the real name unmasked."""
+    import getpass
+
+    from ledger_agent.core import privacy
+
+    while True:
+        first = " ".join(getpass.getpass(f"{label} (hidden): ").split())
+        if not first and optional:
+            return ""
+        if not first or not privacy._full_name_is_meaningful(privacy._canonical_name(first)):
+            _print("  That is empty or a placeholder. Try again.", "yellow")
+            continue
+        if first == " ".join(getpass.getpass("  Type it again: ").split()):
+            return first
+        _print("  The two entries differ. Try again.", "yellow")
+
+
+def cmd_names(args: list[str]) -> int:
+    """Names to mask, in the system password store: ``set``, ``status`` or ``clear``."""
+    from ledger_agent.core import name_store, privacy
+
+    action = args[0].lower() if args else "status"
+    if len(args) > 1 or action not in ("set", "status", "clear"):
+        # Never echo the arguments: someone may have typed a name here.
+        _print("Usage: ledger names set | status | clear  (names are asked for, hidden)")
+        return 1
+    try:
+        if action == "set":
+            if not sys.stdin.isatty():
+                _print("Run this in your own terminal: the names are typed at a hidden prompt.")
+                return 1
+            name_store._usable_keyring()  # fail before asking for anything
+            entity = _ask_hidden_twice("Company name")
+            partners = [_ask_hidden_twice("Partner 1"), _ask_hidden_twice("Partner 2")]
+            while more := _ask_hidden_twice(f"Partner {len(partners) + 1}, or Enter to finish",
+                                            optional=True):
+                partners.append(more)
+            name_store.save([entity], partners)
+            _print("Saved in this computer's password store.", "green")
+        elif action == "clear":
+            _print("Removed." if name_store.clear() else "Nothing was stored.")
+            return 0
+    except name_store.NameStoreError as e:
+        _print(str(e), "red")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        _print("\nCancelled; nothing was saved.")
+        return 1
+    privacy.refresh_protected_names()
+    kinds = [k for k, _ in privacy.get_protected_names()]
+    _print(f"Names known to the privacy filter: company {kinds.count('entity')}, "
+           f"partners {kinds.count('person')}")
+    _print("Ready for remote AI: " + ("yes" if privacy.protected_names_configured() else "no"))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Main dispatcher (called by legacy main.py and by the ledger entrypoint)
 # ---------------------------------------------------------------------------
@@ -442,6 +499,7 @@ _COMMANDS: dict[str, tuple] = {
     "reconcile": (cmd_reconcile, "r",  "Run reconciliation"),
     "summary":   (cmd_summary,   "su", "Customer outcome summary (W27)"),
     "audit":     (cmd_audit,     "a",  "CPA-style self-audit of the year"),
+    "names":     (cmd_names,     "n",  "Names to mask, kept in the password store"),
 }
 
 

@@ -228,6 +228,7 @@ def _import_single(
 
     # Check duplicate
     if ImportRegistry.already_imported(acct.id, stmt.statement_period) and not force:
+        SnapshotRepo.refresh_period_start(acct.id, stmt.snapshot)
         raise _AlreadyImportedSkip()
 
     # Persist

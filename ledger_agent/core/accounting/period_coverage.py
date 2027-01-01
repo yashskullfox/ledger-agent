@@ -27,6 +27,10 @@ C-32: a month also has to agree with the books.  A statement whose transactions 
 explain its closing balance, or whose opening balance differs from the prior closing,
 makes that month incomplete, so annual figures need twelve months that match.
 
+C-36: a statement that covers several months covers each of them.  Its activity cannot be
+split by month, so figures never stop in the middle of it: they run to its last month or
+stop before its first.  One that began in the prior year counts for this year's months only.
+
 Pure module: reads SQLite via ``get_conn`` only.
 """
 from __future__ import annotations
@@ -48,6 +52,11 @@ class PeriodCoverage:
     unreconciled: dict[str, list[int]] = field(default_factory=dict)
     complete_months: list[int] = field(default_factory=list)  # months complete for all accounts
     complete_through_month: int = 0  # largest M such that months 1..M are all complete
+    # (first, last) month of each statement that covers several months
+    combined: list[tuple[int, int]] = field(default_factory=list)
+
+    def _splits_a_statement(self, month: int) -> bool:
+        return any(first <= month < last for first, last in self.combined)
 
     @property
     def is_full_year(self) -> bool:
@@ -55,7 +64,10 @@ class PeriodCoverage:
 
     @property
     def last_complete_quarter(self) -> int:
-        return self.complete_through_month // 3
+        for q in range(self.complete_through_month // 3, 0, -1):
+            if not self._splits_a_statement(3 * q):
+                return q
+        return 0
 
     @property
     def basis(self) -> str:
@@ -130,15 +142,17 @@ def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
 
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT s.account_id, s.statement_period FROM account_snapshots s "
+            "SELECT s.account_id, s.statement_period, s.period_start "
+            "FROM account_snapshots s "
             "JOIN accounts a ON a.id = s.account_id WHERE a.entity_id = ? "
             "UNION "
-            "SELECT t.account_id, t.statement_period FROM transactions t "
+            "SELECT t.account_id, t.statement_period, NULL FROM transactions t "
             "JOIN accounts a ON a.id = t.account_id WHERE a.entity_id = ?",
             (entity_id, entity_id),
         ).fetchall()
 
-    for account_id, period in rows:
+    spans: dict[str, set[tuple[int, int]]] = {}
+    for account_id, period, first in rows:
         if not period:
             continue
         if period < year_prefix:
@@ -149,7 +163,12 @@ def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
             continue
         m = _month_of(period, fiscal_year)
         if m is not None:
-            covered.setdefault(account_id, set()).add(m)
+            start = m
+            if first and first < period:
+                start = 1 if first < year_prefix else (_month_of(first, fiscal_year) or m)
+            covered.setdefault(account_id, set()).update(range(start, m + 1))
+            if start < m:
+                spans.setdefault(account_id, set()).add((start, m))
 
     cov = PeriodCoverage(fiscal_year=fiscal_year, entity_id=entity_id)
     if not covered:
@@ -174,6 +193,14 @@ def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
     # had no activity to report, so they are complete by definition.
     inception = 1 if earlier else min(min(ms) for ms in covered.values())
     cov.unreconciled = _unreconciled_months(entity_id, fiscal_year)
+    for account_id, pairs in spans.items():
+        bad = set(cov.unreconciled.get(account_id, ()))
+        for first, last in pairs:
+            if last in bad:
+                bad.update(range(first, last + 1))
+        if bad:
+            cov.unreconciled[account_id] = sorted(bad)
+    cov.combined = sorted({p for pairs in spans.values() for p in pairs})
     broken = {m for months in cov.unreconciled.values() for m in months}
     complete = []
     for m in range(1, 13):
@@ -190,5 +217,7 @@ def compute_period_coverage(entity_id: str, fiscal_year: int) -> PeriodCoverage:
             through = m
         else:
             break
+    while cov._splits_a_statement(through):
+        through = min(first for first, last in cov.combined if first <= through < last) - 1
     cov.complete_through_month = through
     return cov

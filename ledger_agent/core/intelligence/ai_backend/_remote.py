@@ -111,6 +111,8 @@ def build_classify_user_message(safe_description: str, amount: float) -> str:
 
 # ── JSON extraction / validation ──────────────────────────────────────────────
 
+# M-08: reasoning models may put their thinking, which can hold draft JSON, before the answer.
+_THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*\s*(.*?)```", re.DOTALL)
 
 
@@ -123,7 +125,7 @@ def extract_json(raw: str) -> dict[str, Any]:
     """
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("empty model response")
-    text = raw.strip()
+    text = _THINK_RE.sub("", raw).strip()
 
     candidates: list[str] = [m.group(1).strip() for m in _FENCE_RE.finditer(text)]
     candidates.append(text)

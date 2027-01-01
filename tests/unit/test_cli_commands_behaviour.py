@@ -532,7 +532,9 @@ def test_text_and_confirm_fallback(typed):
 
 def test_questionary_cancel_returns_default(monkeypatch):
     class Cancelled:
-        def __init__(self, *_a, **_k): ...
+        def __init__(self, *_a, **_k):
+            pass
+
         def ask(self):
             return None
 

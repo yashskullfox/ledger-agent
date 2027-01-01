@@ -239,3 +239,31 @@ def test_smoke_reports_local_fallback_as_error(monkeypatch, capsys):
     assert rc == 1
     assert "fell back to local" in cap.out
     assert "ZQXLEAKBOOM" not in cap.out + cap.err
+
+
+def test_smoke_ollama_needs_no_key_and_checks_languages(monkeypatch, capsys):
+    """M-08: a model on this computer; the reply carries its thinking before the answer."""
+    _clear_keys(monkeypatch)
+    mod = _load("ai_provider_smoke")
+    seen = []
+
+    class _Model:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=self)
+
+        def create(self, **kw):
+            seen.append(kw)
+            text = kw["messages"][-1]["content"]
+            code = next((min(c) for _l, d, _a, c in mod.LANGUAGES if d in text), "5010")
+            answer = '<think>{"coa_code": "5090"}</think>{"coa_code": "%s", "confidence": 0.9}'
+            msg = types.SimpleNamespace(content=answer % code)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    sdk = types.ModuleType("openai")
+    sdk.OpenAI = _Model
+    monkeypatch.setitem(sys.modules, "openai", sdk)
+    assert mod.main(["--providers", "ollama", "--languages"]) == 0
+    out = capsys.readouterr().out
+    # every description reached the model readable: none was masked as a name
+    assert "languages: 8 of 8 as expected" in out and "code=5090" not in out
+    assert all(kw["max_tokens"] >= 2048 for kw in seen)

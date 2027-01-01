@@ -35,7 +35,7 @@ def _next_period(p: str) -> str:
 def _snapshots(conn, entity_id: str, fiscal_year: int):
     return conn.execute(
         "SELECT s.account_id, a.account_type, s.statement_period, "
-        "       s.beginning_balance, s.ending_balance "
+        "       s.beginning_balance, s.ending_balance, s.period_start "
         "FROM account_snapshots s JOIN accounts a ON a.id = s.account_id "
         "WHERE a.entity_id = ? AND s.statement_period LIKE ? "
         "ORDER BY s.account_id, s.statement_period",
@@ -61,15 +61,19 @@ def find_continuity(conn, entity_id: str, fiscal_year: int) -> ContinuityResult:
         r for r in _snapshots(conn, entity_id, fiscal_year - 1)
         if r[2] == f"{fiscal_year - 1}-12"
     ]
-    for aid, _typ, per, _beg, end in prior_dec:
+    for aid, _typ, per, _beg, end, _start in prior_dec:
         prev[aid] = (per, _dec(end))
-    for aid, typ, per, beg, end in _snapshots(conn, entity_id, fiscal_year):
+    for aid, typ, per, beg, end, start in _snapshots(conn, entity_id, fiscal_year):
         if aid in prev:
             pper, pend = prev[aid]
             b = _dec(beg)
-            if _next_period(pper) != per:
+            # C-36: a statement covering several months follows on from its first month.
+            first, due = start or per, _next_period(pper)
+            if first < due <= per:
+                pass  # overlaps the previous statement: the openings are not comparable
+            elif due != first:
                 res.gaps.append({"account_id": aid, "account_type": typ,
-                                 "from_period": pper, "to_period": per})
+                                 "from_period": pper, "to_period": first})
             elif b is not None and pend is not None:
                 res.checked += 1
                 diff = (b - pend).quantize(Decimal("0.01"))
